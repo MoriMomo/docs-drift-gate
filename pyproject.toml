@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "docs-drift-gate"
+version = "0.2.0"
+description = "Catch documentation drift before tagging a release or merging a PR."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+docs-drift = "docs_drift.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

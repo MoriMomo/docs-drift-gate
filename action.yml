@@ -1,0 +1,32 @@
+name: "Docs-Drift Gate"
+description: "Catch documentation drift before tagging a release or merging a PR."
+
+inputs:
+  command:
+    description: "Subcommand to run (audit or check)"
+    required: false
+    default: "audit"
+  format:
+    description: "Output format (text, json, md)"
+    required: false
+    default: "md"
+  fail-on-warnings:
+    description: "Fail on warning-severity drift items"
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+    - name: Run docs-drift
+      shell: bash
+      run: |
+        ARGS="${{ inputs.command }} --format ${{ inputs.format }}"
+        if [ "${{ inputs.fail-on-warnings }}" = "true" ]; then
+          ARGS="$ARGS --fail-on-warnings"
+        fi
+        python "${{ github.action_path }}/scripts/docs_drift.py" $ARGS
