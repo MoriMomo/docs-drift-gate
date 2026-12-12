@@ -145,7 +145,7 @@ def format_verdict_markdown(verdict: dict) -> str:
                 "| Metric | Before (Baseline) | After (Current) | New Drift |",
                 "| :--- | :---: | :---: | :---: |",
                 f"| Total Drift | {verdict['baseline_drift_count']} | {s['total_drift']} | {verdict['remaining_drift']} |",
-                f"| Doc Validation Errors | — | {len(verdict['doc_validation_errors'])} | {len(verdict['doc_validation_errors'])} |",
+                f"| Doc Validation Errors | - | {len(verdict['doc_validation_errors'])} | {len(verdict['doc_validation_errors'])} |",
                 "",
             ]
         )
@@ -182,6 +182,10 @@ def format_verdict_markdown(verdict: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            reconfig(errors="replace")
     parser = argparse.ArgumentParser(description="Verify that all documentation drift is resolved.")
     parser.add_argument("--repo", default=".", help="Path to repository root (default: .)")
     parser.add_argument("--src-dir", default=None, help="Optional relative source subdirectory")

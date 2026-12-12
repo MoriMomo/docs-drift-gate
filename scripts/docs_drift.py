@@ -71,7 +71,32 @@ def _detect_audit_base(repo_root: Path) -> str | None:
     return None
 
 
+def _configure_safe_stdio() -> None:
+    """Ensure stdout/stderr never raise UnicodeEncodeError on non-UTF-8 pipes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            reconfig(errors="replace")
+
+
+def _supports_unicode_stdout() -> bool:
+    """Return True if stdout encoding can represent CLI status glyphs."""
+    enc = getattr(sys.stdout, "encoding", None) or "ascii"
+    try:
+        "●↳✓✗—".encode(enc)
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
+
+
 def _format_text_report(verdict: dict, quiet: bool = False) -> str:
+    use_unicode = _supports_unicode_stdout()
+    bullet = "●" if use_unicode else "*"
+    arrow = "↳" if use_unicode else "->"
+    ok_mark = "✓" if use_unicode else "OK"
+    fail_mark = "✗" if use_unicode else "X"
+    dash = "—" if use_unicode else "-"
+
     use_color = sys.stdout.isatty()
     bold = "\033[1m" if use_color else ""
     red = "\033[31m" if use_color else ""
@@ -107,18 +132,18 @@ def _format_text_report(verdict: dict, quiet: bool = False) -> str:
     for cat, items in verdict["drift"].items():
         if not items:
             continue
-        lines.append(f"{bold}● {labels.get(cat, cat)} ({len(items)}){reset}")
+        lines.append(f"{bold}{bullet} {labels.get(cat, cat)} ({len(items)}){reset}")
         for item in items:
             loc = f"{item['location']}:{item['line']}" if item.get("line") else item["location"]
             sev_color = yellow if item.get("severity") == "warning" else red
             lines.append(f"  {sev_color}{loc}{reset}  {item['token']}")
             if item.get("hint"):
-                lines.append(f"  {dim}↳ {item['hint']}{reset}")
+                lines.append(f"  {dim}{arrow} {item['hint']}{reset}")
         lines.append("")
 
     doc_errs = verdict.get("doc_validation_errors", [])
     if doc_errs:
-        lines.append(f"{bold}● Markdown validation errors ({len(doc_errs)}){reset}")
+        lines.append(f"{bold}{bullet} Markdown validation errors ({len(doc_errs)}){reset}")
         for err in doc_errs:
             lines.append(f"  {red}{err['location']}:{err['line']}{reset}  {err['message']}")
         lines.append("")
@@ -129,12 +154,12 @@ def _format_text_report(verdict: dict, quiet: bool = False) -> str:
         extra = ""
         if verdict.get("excluded_pre_existing"):
             extra = f" (excluded {verdict['excluded_pre_existing']} pre-existing findings)"
-        lines.append(f"{green}✓ PASS{reset} — 0 blocking findings{extra}")
+        lines.append(f"{green}{ok_mark} PASS{reset} {dash} 0 blocking findings{extra}")
     else:
         extra = ""
         if verdict.get("excluded_pre_existing"):
             extra = f" (excluded {verdict['excluded_pre_existing']} pre-existing; run `docs-drift check` for all)"
-        lines.append(f"{red}✗ FAIL{reset} — {rem} drift findings, {err_count} doc errors{extra}")
+        lines.append(f"{red}{fail_mark} FAIL{reset} {dash} {rem} drift findings, {err_count} doc errors{extra}")
 
     return "\n".join(lines)
 
@@ -326,6 +351,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_safe_stdio()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # Default to `check` when no subcommand is provided
     if not any(tok in SUBCOMMANDS for tok in raw_argv if not tok.startswith("-")):
@@ -348,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "audit":
             return _run_scan(args, mode="audit")
         return _run_scan(args, mode="check")
+    except UnicodeError:
+        raise
     except ValueError as exc:
         if getattr(args, "format", "text") == "json":
             print(json.dumps({"error": True, "message": str(exc), "exit_code": 2}))

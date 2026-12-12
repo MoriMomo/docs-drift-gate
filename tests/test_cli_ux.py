@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,10 +11,11 @@ CLI = ROOT / "scripts" / "docs_drift.py"
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_pkg"
 
 
-def _run(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+def _run(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(CLI), *args],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -25,7 +27,7 @@ class TestDocsDriftCliUx(unittest.TestCase):
         proc = _run(["--repo", str(FIXTURE)])
         self.assertEqual(proc.returncode, 1)
         self.assertIn("Missing from docs", proc.stdout)
-        self.assertIn("✗ FAIL", proc.stdout)
+        self.assertRegex(proc.stdout, r"(?:✗|X) FAIL")
 
         schema_proc = _run(["schema"])
         self.assertEqual(schema_proc.returncode, 0)
@@ -95,6 +97,45 @@ class TestDocsDriftCliUx(unittest.TestCase):
             err_json = json.loads(err_proc.stdout)
             self.assertTrue(err_json["error"])
             self.assertEqual(err_json["exit_code"], 2)
+
+    def test_cp1252_stdout_encoding_does_not_crash(self) -> None:
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+        proc = _run(["--repo", str(FIXTURE)], env=env)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Missing from docs", proc.stdout)
+        self.assertIn("X FAIL", proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            pkg = repo / "pkg"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text(
+                '__all__ = ["deploy"]\n\ndef deploy():\n    """Deploy \U0001f680 \u2014 fast."""\n    pass\n',
+                encoding="utf-8",
+            )
+            (repo / "README.md").write_text("# pkg\n", encoding="utf-8")
+
+            p1 = _run(["--repo", str(repo)], env=env)
+            self.assertEqual(p1.returncode, 1)
+            self.assertIn("X FAIL", p1.stdout)
+
+            p2 = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "collect_drift.py"), "--repo", str(repo), "--format", "md"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p2.returncode, 0)
+
+            p3 = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "verify_patch.py"), "--repo", str(repo), "--format", "md"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p3.returncode, 1)
 
 
 if __name__ == "__main__":

@@ -1063,6 +1063,10 @@ def format_markdown(report: dict) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfig = getattr(stream, "reconfigure", None)
+        if callable(reconfig):
+            reconfig(errors="replace")
     parser = argparse.ArgumentParser(description="Scan a repository for documentation drift.")
     parser.add_argument("--repo", default=".", help="Path to repository root (default: .)")
     parser.add_argument("--src-dir", default=None, help="Optional relative source subdirectory")
