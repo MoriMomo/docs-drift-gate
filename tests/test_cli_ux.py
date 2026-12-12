@@ -11,13 +11,20 @@ CLI = ROOT / "scripts" / "docs_drift.py"
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_pkg"
 
 
-def _run(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def _run(
+    args: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    encoding: str | None = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(CLI), *args],
         cwd=cwd,
         env=env,
         capture_output=True,
         text=True,
+        encoding=encoding,
+        errors="replace" if encoding else None,
         check=False,
     )
 
@@ -100,7 +107,7 @@ class TestDocsDriftCliUx(unittest.TestCase):
 
     def test_cp1252_stdout_encoding_does_not_crash(self) -> None:
         env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
-        proc = _run(["--repo", str(FIXTURE)], env=env)
+        proc = _run(["--repo", str(FIXTURE)], env=env, encoding="cp1252")
         self.assertEqual(proc.returncode, 1)
         self.assertIn("Missing from docs", proc.stdout)
         self.assertIn("X FAIL", proc.stdout)
@@ -115,7 +122,7 @@ class TestDocsDriftCliUx(unittest.TestCase):
             )
             (repo / "README.md").write_text("# pkg\n", encoding="utf-8")
 
-            p1 = _run(["--repo", str(repo)], env=env)
+            p1 = _run(["--repo", str(repo)], env=env, encoding="cp1252")
             self.assertEqual(p1.returncode, 1)
             self.assertIn("X FAIL", p1.stdout)
 
@@ -124,6 +131,8 @@ class TestDocsDriftCliUx(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="cp1252",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p2.returncode, 0)
@@ -133,6 +142,8 @@ class TestDocsDriftCliUx(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="cp1252",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p3.returncode, 1)
