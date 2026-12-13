@@ -1,59 +1,70 @@
 ---
 name: docs-drift-gate
-description: Verify release readiness and catch docs drift before tagging a release or merging public API changes. Runs deterministic local AST and Markdown scanners to compare public API exports, function signatures/kwargs, CLI flags, and subcommands (plus optional package.json exports/bin) against README.md and docs/, guides minimal doc patches, and runs a finish gate to confirm zero new drift and valid Markdown links.
+description: Check that README.md and docs/ still match the code, and fix what went out of date. Use this whenever someone is about to tag a release, publish a package or merge a public API change, and whenever they ask things like "is the README up to date?", "I renamed a flag, what docs need changing?", "are the docs still accurate?" or "check for broken links in the docs", even if they never say "docs drift". Scans Python exports, function signatures and argparse/Click/Typer commands and flags, package.json exports and bin, Markdown links and Python examples, then gates on new problems only. Not for prose editing or writing docs from scratch.
 ---
 
 # Docs-Drift Gate
 
-Audit a repository for documentation drift before cutting a release or merging a public API change. Run the deterministic scanner first—never eyeball files—patch only confirmed drift, and pass the finish gate before reporting done.
+A local scanner compares the code with the docs and lists every mismatch. Your job is to judge each finding, fix the docs, and re-run the scan. Scanning beats reading because a person or a model skims past a renamed flag; the judging is yours because a static scanner can be wrong.
 
-## When NOT to Activate
+## Skip this skill for
 
-Do **not** use this skill for:
-- Grammar, spelling, or prose style rewrites unrelated to code-to-docs accuracy.
-- Greenfield documentation generation from scratch for a repo with no `README.md` or `docs/`.
-- Non-code repositories (pure notes, design docs, or marketing sites).
+- Grammar or style edits with no accuracy question.
+- Writing documentation for a project that has none.
+- Repositories without code.
 
-## Workflow
+## 1. Scan
 
-### 1. Run one command
-From the repository root (use `audit` for PRs/releases to gate only on new drift, or `check` for a full scan):
+`<skill-dir>` is the folder that contains this SKILL.md. Run from the root of the repository being checked:
 
 ```bash
-python3 scripts/docs_drift.py audit --format json --quiet
+python <skill-dir>/scripts/docs_drift.py audit --format json --quiet
 ```
 
-- Do **not** edit any files before reading the JSON output.
-- If `gate` is `"PASS"`, report **PASS** and stop.
+Use `python3` if `python` is missing, or `py` on Windows. It needs Python 3.10+ and nothing else.
 
-### 2. Triage findings using inline `actions[]` and `hint`
-Each finding includes `rule_id`, `severity`, `line`, `fingerprint`, and `hint`:
+- `audit` reports only problems introduced since the branch point, or since the last release tag when run on the default branch. Use it for pull requests and releases. Pass `--base v1.2.0` to compare with a specific version.
+- `check` reports everything. Use it when someone asks whether the docs are accurate overall.
 
-- `missing_from_docs` (`DDG-001`): Public `__all__` or `package.json` export absent from docs.
-- `stale_in_docs` (`DDG-002`): Documented `from pkg import ...` or `` `pkg.sym` `` missing in code.
-- `cli_flag_missing` (`DDG-003`) / `cli_flag_stale` (`DDG-004`): `argparse`/Click/Typer `--flag` drift.
-- `cli_subcommand_missing` (`DDG-005`) / `cli_subcommand_stale` (`DDG-006`): `add_parser`/`@click.command`/`@app.command` drift.
-- `kwarg_drift` (`DDG-007`): Documented Python call `fn(old_kw=...)` mismatches the AST signature.
+Exit code 0 means pass, 1 means findings, 2 means bad arguments or config.
 
-Read `references/edge-cases.md` **only** for `.docs-drift.json`, `--baseline` gating, re-exports, dynamic CLIs, or monorepo scoping.
+Read `notes[]` before you report a pass. It lists files that could not be read, says which checks were limited, and says when there was nothing to check. If nothing was checked, say that instead of "the docs are up to date".
 
-### 3. Propose and apply minimal doc patches
-- Edit **documentation only** (`README.md`, `docs/**/*.md`). Never alter source code to match stale docs unless explicitly asked.
-- Preserve existing headings and tone; use `<!-- docs-drift-ignore: <token> -->` for intentional migration notes.
-- Present results using `references/report-template.md`.
+## 2. Judge each finding
 
-### 4. Run the finish gate
-Run the command listed in `next_steps[]` (or `check`):
+| Rule | Meaning |
+| :--- | :--- |
+| `DDG-001` | An exported name is not mentioned in the docs |
+| `DDG-002` | The docs mention a name the code doesn't have |
+| `DDG-003` / `DDG-004` | A CLI flag is undocumented / documented but gone |
+| `DDG-005` / `DDG-006` | A CLI subcommand is undocumented / documented but gone |
+| `DDG-007` | An example passes a keyword argument the function doesn't accept |
+| `doc_validation_errors[]` | Broken relative link, unclosed code block, or Python example that doesn't parse |
 
-```bash
-python3 scripts/docs_drift.py check --format md
-```
+Each finding shows only the first place a name appears, so search the docs for the rest. Open the source line and the doc line for each finding before editing. The scanner doesn't run the code, so it can't see names created at runtime, and a flag in the docs may belong to another tool.
 
-- Use `--baseline drift.json` (or `audit`) to allow legacy drift while failing on new drift.
-- Report **PASS** only when the gate exits `0` (zero blocking drift and zero broken local Markdown links or invalid Python fenced blocks).
+- **Real drift:** fix the docs. For a rename, change the old name to the new one rather than deleting the passage.
+- **False alarm:** leave the docs alone and tell the user. Changing correct docs to satisfy a scanner makes them worse.
+- **Deliberate mention of something removed**, such as a migration guide: add `<!-- docs-drift-ignore: --old-flag -->` to that file.
+- **The code looks wrong and the docs look right:** ask the user. The fix may belong in the code.
 
-## Guardrails
+`DDG-004` and `DDG-006` are usually warnings, which don't fail the gate. Check them too, though they are the most likely to be false alarms. `audit` raises them to errors when the old version still had the flag or command, because then it was certainly removed or renamed.
 
-- **Local-only:** Stdlib-only, zero network calls, strict `--repo` boundary (rejects symlinks and `../` traversal).
-- **Private symbols excluded:** `_`-prefixed names are ignored; never document private helpers.
-- **No fabricated behavior:** Use the scanner's `hint` or inspect the exact source line before describing any symbol or flag.
+## 3. Check what the scan can't
+
+The scan compares names. A clean scan doesn't mean the sentences around those names are true, so read for the rest yourself:
+
+- **For a branch or release,** read the diff since the base. Look for changed method and class arguments, defaults, allowed values and behavior, and for a flag removed from one command that another still has. Search the docs for each old name.
+- **For "is this accurate?",** compare each claim in the docs with the code: allowed values, defaults, short flags (`-F`), which options work together, supported Python versions and dependencies. `pyproject.toml` or `package.json` settles the last two.
+
+Report problems that were there before the change separately, and leave them alone unless the user asked for a full check.
+
+## 4. Fix the docs
+
+Edit only `README.md` and `docs/`, unless the user asks for more. Mention old names you find elsewhere instead of changing them: a CI job, for example, may install an older version that still needs the old flag. Keep the existing headings and tone, and describe behavior you confirmed in the source, not behavior guessed from a name.
+
+## 5. Scan again
+
+Run the command in `next_steps[]` as given. Report a pass only when it exits 0, then summarize using `references/report-template.md`.
+
+Read `references/edge-cases.md` when you need `.docs-drift.json`, a baseline for old problems, a monorepo setup, or the list of things the scanner can't see.

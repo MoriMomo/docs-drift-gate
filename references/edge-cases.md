@@ -1,39 +1,69 @@
-# Edge Cases & Scoping Rules
+# Edge cases and configuration
 
-Load this reference only when `collect_drift.py` flags ambiguous symbols, legacy debt, or non-standard layouts.
+## Config file (`.docs-drift.json`)
 
-## 1. Repo-level config (`.docs-drift.json`)
-Place `.docs-drift.json` at the repository root to pin defaults without repeating flags:
+Put it in the repository root. `docs_drift.py init` writes a starter version.
 
 ```json
 {
   "src_dir": "packages/core/src",
   "docs_dir": "packages/core/docs",
-  "exclude": ["**/generated_*.py", "docs/archive/**"],
+  "exclude": ["**/generated_*.py", "examples/*", "docs/archive/**"],
   "ignore": ["--legacy-mode", "old_helper"],
   "lang": "auto"
 }
 ```
 
-CLI flags (`--src-dir`, `--docs-dir`, `--lang`) override `.docs-drift.json`.
+- `exclude` skips code and doc files.
+- `ignore` silences names everywhere. To silence a name from inside a doc, use `<!-- docs-drift-ignore: old_helper, --legacy-mode -->`. That comment also applies to the whole repository.
+- In a monorepo, point `src_dir` and `docs_dir` at one package. The root `README.md` is always scanned.
 
-## 2. Legacy drift & release gating (`--since` and `--baseline`)
-- **Tag diffing:** `python3 scripts/collect_drift.py --repo . --since v0.1.0 --new-only` uses `git cat-file --batch` to compare `v0.1.0` against `HEAD` and reports only `new_in_release` drift.
-- **Baseline gate:** Save a pre-change scan (`collect_drift.py --repo . > drift.json`), patch only your PR's drift, and run `verify_patch.py --repo . --baseline drift.json`. It exits `0` if zero new drift and zero broken Markdown links/Python fences were introduced.
+## What `audit` compares with
 
-## 3. JS/TS `package.json` support (`--lang auto|js`)
-When `--lang auto` detects `package.json` in `--repo` or `--src-dir` (or when `--lang js` is passed), `bin` commands and `exports` subpath keys (excluding `"."`) are checked against `README.md` and `docs/`.
+| Where it runs | Compared with |
+| :--- | :--- |
+| Feature branch or pull request | The commit where it left the default branch |
+| Default branch (`main`, `master`, or the remote default) | The latest release tag |
+| A commit that is itself tagged, with no local changes | The release before it |
+| No branch point and no tag | Nothing: it does a full scan and says so in `notes[]` |
 
-## 4. `kwarg_drift` caveats
-- Only top-level public `def`/`async def` functions with unambiguous names are checked against ` ```python ` / ` ```py ` blocks.
-- Functions accepting `**kwargs` are skipped to avoid false positives.
+It scans both versions and reports what only the newer one has, including doc problems and broken links. CI needs the full history (`fetch-depth: 0`) for this.
 
-## 5. Intentionally documented removed symbols
-If `docs/migration.md` intentionally references a removed flag or symbol, add an inline HTML comment in that file:
+## Accepting old problems
 
-```markdown
-<!-- docs-drift-ignore: --legacy-mode, old_helper -->
+```bash
+python <skill-dir>/scripts/docs_drift.py check --save-baseline drift.json
+python <skill-dir>/scripts/docs_drift.py check --baseline drift.json
 ```
 
-## 6. Dynamic CLI flags
-Flags generated dynamically at runtime (for example, looping over a dict to call `add_argument`) are invisible to static AST parsing. Note this limitation in your verdict instead of guessing.
+The baseline covers drift and Markdown errors. Moving a problem to another line doesn't make it new.
+
+## What counts as public
+
+- **Exports:** `__all__` in a package's `__init__.py`, in modules it re-exports (`from .core import *`, `__all__ += core.__all__`), and in modules outside any package. `__all__` in other modules inside a package is treated as internal.
+- **Flags and subcommands:** everything except helper code. When the repository has a Python package, `scripts/`, `tools/`, `examples/`, `docs/`, `tests/` and files like `noxfile.py` are helpers: their flags may appear in docs but don't have to. If one of those folders is the product, set `src_dir` to it.
+
+## What counts as documented
+
+An export counts when its name appears in backticks (`run`, `run(x)`, `acme.run`), as a heading, in an import, or as a call in a Python example. CamelCase and snake_case names also count in plain text; a plain word such as "run" doesn't. For a flag with several spellings, documenting one is enough.
+
+Generated reference pages count too: mkdocstrings (`::: acme`), Sphinx `automodule` and similar cover the names they render. If the docs generate CLI help (mkdocs-click, sphinx-click, `program-output`), undocumented flags and subcommands are not reported, and `notes[]` says so.
+
+## What is skipped on purpose
+
+- Changelogs, release notes and migration guides may mention removed names and old examples.
+- In a repository that builds a docs website (MkDocs, Sphinx, Docusaurus and others), links from `docs/` to pages without a file extension or ending in `.html` are not checked, because only the site build knows them.
+- Python examples that use `...` for omitted code, or a comment as the body of a block, are not reported as invalid.
+- Flags on another tool's command line. This works best when `pyproject.toml` declares the project's own commands.
+
+## What the scanner can't see
+
+- Names or flags created at runtime, such as `add_argument` in a loop over a dict. It stays quiet about packages that define `__getattr__` or star-import another library.
+- Public names that aren't in `__all__`.
+- JavaScript and TypeScript source. Only `package.json` `exports` and `bin` are read, so named exports, function signatures and CLI flags are not checked.
+- Keyword arguments of methods and classes, functions that take `**kwargs`, and function names defined more than once.
+- Problems inside `.rst`, `.mdx` and `.adoc` files. They are only searched for names, so they can show that something is documented but not that it is out of date. `notes[]` says when this applies.
+- Links to web pages, and `#anchors`.
+- Which command a flag belongs to. If two commands share `--line-length` and one drops it, the docs still look right.
+
+Mention the ones that apply when you report the result.

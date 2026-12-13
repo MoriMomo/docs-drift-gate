@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.3.0
+
+### Fixed
+- **Installs:** `pip install .` no longer crashes with a `RecursionError`, and the package now includes the scripts and `SKILL.md`. `SKILL.md` and `next_steps[]` give commands that work from the scanned repository.
+- **Self-scanning:** dot-folders and installed copies of this skill are skipped, so installing it no longer adds findings.
+- **`audit` on the default branch** compares with the latest release tag. It used to compare the branch with itself and always pass.
+- **`audit` decides what is new** by scanning both versions. It now catches new docs for things that never existed and docs that were deleted, and it no longer fails on broken links that were already there.
+- **Accurate docs no longer fail:** `run()` and qualified names, headings, multi-line and aliased imports, file names such as `main.py`, constants, re-exports, submodules, underscore and on/off flags, flag aliases, hidden flags, `package.json` subpaths, code blocks with attributes, doctest examples, blocks inside lists and quotes, and root-relative or percent-encoded links.
+- **False alarms found by scanning real projects** (httpx, pipx, mkdocs, black, typer, rich-cli): `__all__` in internal modules, flags of helper scripts and tests, names written without backticks, generated API and CLI reference pages, changelogs, links that only a docs website can resolve, other tools' flags, terminal output, and abbreviated Python examples.
+- **Files with a byte order mark** are scanned instead of skipped.
+
+### Added
+- Exports added with `__all__ +=`, `.append()`, `.extend()` or list addition.
+- Typer options named after their parameter.
+- `notes[]` in the JSON output, for files that couldn't be read and scans with nothing to check.
+- `.rst`, `.mdx` and `.adoc` files are searched for documented names.
+- Line numbers on stale-name findings.
+- `base` input for the GitHub Action. Inputs are now passed through the environment.
+
+### Changed
+- `SKILL.md` tells agents what to check by reading, since the scan only compares names.
+- `audit` fails when the docs still mention a flag or subcommand that this change removed. That used to be a warning.
+- `--save-baseline` also records Markdown errors.
+- `verify_patch.py` no longer fails on warnings, matching `docs_drift.py`.
+- The Python package is now `docs_drift_gate` (was `docs_drift`).
+- JS/TS support is described as what it is: `package.json` only.
+
 ## v0.2.0
 
 ### Added

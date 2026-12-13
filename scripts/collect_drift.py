@@ -7,7 +7,7 @@ Extracts:
   - CLI --flags and subcommands from argparse, click, and typer AST
   - Optional package.json exports and bin entries (--lang auto/js)
   - Documented symbol references, --flags, subcommands, and Python calls in Markdown
-  - Optional git-tag AST diffing (--since <ref>) via git cat-file --batch
+  - Optional comparison with a git ref (--since <ref>), by scanning a temporary copy of it
 """
 
 from __future__ import annotations
@@ -20,9 +20,23 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from markdown_docs import (  # noqa: E402
+    PYTHON_LANGS,
+    code_spans,
+    is_history,
+    parse_python_fence,
+    split_markdown,
+    strip_code_spans,
+)
 
 EXCLUDED_DIRS = {
     ".git",
@@ -43,6 +57,13 @@ EXCLUDED_DIRS = {
     "fixtures",
     ".eggs",
 }
+
+TEST_DIRS = {"tests", "test"}
+# In a repo that has a package, code in these places supports development.
+HELPER_DIRS = {"scripts", "tools", "examples", "example", "benchmarks", "benchmark", "docs", "doc", "docs_src", "samples", "ci"}
+HELPER_FILES = {"setup.py", "noxfile.py", "tasks.py", "conftest.py", "fabfile.py"}
+# Other doc formats: names found there count as documented, but nothing else is checked.
+LOOSE_DOC_SUFFIXES = {".rst", ".mdx", ".adoc"}
 
 COMMON_NON_APP_FLAGS = {
     "--help",
@@ -69,16 +90,34 @@ RULE_META = {
 }
 
 IGNORE_PATTERN = re.compile(r"<!--\s*docs-drift-ignore:\s*([^>]+?)\s*-->")
-FLAG_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(--[a-z][a-z0-9-]{1,})")
+# Group 1 is the optional "no-" in the common `--[no-]color` notation.
+FLAG_PATTERN = re.compile(r"(?<![A-Za-z0-9_-])--(\[no-\])?([A-Za-z][\w-]*)")
 IMPORT_REF_PATTERN = re.compile(
-    r"from\s+([a-zA-Z_][a-zA-Z0-9_.]*)\s+import\s+([a-zA-Z_][a-zA-Z0-9_,\s]+)"
+    r"\bfrom[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n`#(]+))"
 )
-ATTR_REF_PATTERN = re.compile(r"`([a-zA-Z_][a-zA-Z0-9_]*)\.([a-zA-Z_][a-zA-Z0-9_]*)`")
-BACKTICK_IDENT_PATTERN = re.compile(r"`([a-zA-Z_][a-zA-Z0-9_-]*)`")
-FENCE_START_PATTERN = re.compile(r"^\s*```([a-zA-Z0-9_-]*)\s*$")
-FENCE_END_PATTERN = re.compile(r"^\s*```\s*$")
 SHELL_LANGS = {"", "bash", "sh", "shell", "console", "zsh", "powershell", "pwsh"}
-PYTHON_LANGS = {"python", "py"}
+COMMAND_PREFIXES = {"$", "sudo", "uv", "run", "uvx", "npx", "pipx", "poetry", "python", "python3", "py", "-m"}
+# Flags on these command lines belong to the other tool, not to the scanned project.
+FOREIGN_TOOLS = {
+    "apt", "apt-get", "black", "brew", "bun", "cargo", "cmake", "conda", "coverage", "curl", "deno", "docker", "eslint",
+    "gh", "git", "go", "helm", "kubectl", "make", "mypy", "node", "nox", "npm", "npx", "pip", "pip3", "pipx", "pnpm",
+    "poetry", "pre-commit", "pytest", "ruff", "ssh", "systemctl", "terraform", "tox", "tsc", "uv", "uvicorn", "uvx",
+    "vite", "wget", "yarn",
+}
+# API reference directives from mkdocstrings and Sphinx, with the symbol or module they render.
+AUTODOC_PATTERN = re.compile(r"^\s*(?::::|\.\.\s+(?:py:)?auto\w+::|`{3,}\{auto\w+\})\s+([A-Za-z_][\w.]*)", re.M)
+# Directives that render a command's whole --help output.
+CLI_AUTODOC_PATTERN = re.compile(
+    r"^\s*(?::::\s+mkdocs-(?:click|typer)|(?:\.\.\s+|`{3,}\{)(?:"
+    r"(?:program|command)-output\b[^\n]*\s(?:--help|-h)\b|(?:click|typer|argparse|autoprogram|sphinx_argparse_cli)(?:::|\})))",
+    re.M,
+)
+# `config.json` names a file, not the attribute `json` of a module called config.
+FILE_EXTENSIONS = {
+    "bat", "cfg", "cmd", "com", "conf", "css", "csv", "db", "dev", "env", "exe", "gif", "html", "ini", "io", "ipynb",
+    "jpg", "js", "json", "jsx", "lock", "log", "md", "mjs", "org", "pdf", "png", "ps1", "py", "pyi", "rst", "sh", "sql",
+    "svg", "toml", "ts", "tsx", "txt", "xml", "yaml", "yml", "zip",
+}
 
 
 @dataclass
@@ -103,17 +142,43 @@ class CodeInventory:
     subcommand_meta: dict[str, dict] = field(default_factory=dict)
     func_params: dict[str, dict] = field(default_factory=dict)
     ambiguous_funcs: set[str] = field(default_factory=set)
+    export_lines: dict[str, int] = field(default_factory=dict)
+    flag_aliases: dict[str, set[str]] = field(default_factory=dict)  # --flag -> its other spellings
+    optional_flags: set[str] = field(default_factory=set)  # valid, but fine to leave undocumented
+    module_vars: set[str] = field(default_factory=set)
+    dynamic_packages: set[str] = field(default_factory=set)  # names can't be listed statically
+    star_imports: list[tuple[str, str]] = field(default_factory=list)
+    standalone_commands: dict[str, tuple[str, str, int, str]] = field(default_factory=dict)
+    added_commands: set[str] = field(default_factory=set)
+    js_packages: set[str] = field(default_factory=set)
+    js_specifiers: dict[str, str] = field(default_factory=dict)  # subpath -> import specifier
+    unscanned: list[str] = field(default_factory=list)
+    optional_subcommands: set[str] = field(default_factory=set)
+    knows_progs: bool = False  # the project declares its command names
+    internal_exports: dict[str, list[tuple[str, int]]] = field(default_factory=dict)  # file -> its `__all__`
+    reexports: dict[str, set[str]] = field(default_factory=dict)  # __init__ file -> modules whose `__all__` it adds
+    star_reexports: dict[str, set[str]] = field(default_factory=dict)  # __init__ file -> star-imported modules
+    has_dunder_all: set[str] = field(default_factory=set)
 
 
 @dataclass
 class DocInventory:
     files: list[str] = field(default_factory=list)
     mentioned_symbols: set[str] = field(default_factory=set)
-    explicit_pkg_refs: dict[str, str] = field(default_factory=dict)  # symbol -> rel_path
-    documented_flags: dict[str, str] = field(default_factory=dict)  # --flag -> rel_path
-    documented_subcommands: dict[str, str] = field(default_factory=dict)  # cmd -> rel_path
+    # The dicts below map a name to the (file, line) where it first appears.
+    explicit_pkg_refs: dict[str, tuple[str, int]] = field(default_factory=dict)
+    documented_flags: set[str] = field(default_factory=set)
+    flag_refs: dict[str, tuple[str, int]] = field(default_factory=dict)  # without other tools' flags
+    documented_subcommands: dict[str, tuple[str, int]] = field(default_factory=dict)
+    nested_words: set[str] = field(default_factory=set)  # documented, but not checked for being stale
     python_calls: list[dict] = field(default_factory=list)
     ignored_tokens: set[str] = field(default_factory=set)
+    unscanned: list[str] = field(default_factory=list)
+    text: str = ""
+    loose_files: list[str] = field(default_factory=list)
+    loose_words: set[str] = field(default_factory=set)
+    autodoc_modules: set[str] = field(default_factory=set)
+    cli_autodoc: bool = False
 
 
 @dataclass
@@ -141,20 +206,32 @@ def _is_excluded(rel_path: str, exclude_globs: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel_path, pat) for pat in exclude_globs)
 
 
+def _is_skipped_dir(name: str, include_tests: bool = False) -> bool:
+    if include_tests and name in TEST_DIRS:
+        return False
+    # Dot-folders hold tooling, including installed copies of this skill.
+    return name in EXCLUDED_DIRS or name.startswith(".") or name.endswith(".egg-info")
+
+
+def _is_this_skill(path: Path) -> bool:
+    return (path / "SKILL.md").is_file() and (path / "scripts" / "collect_drift.py").is_file()
+
+
 def _iter_files(
     root: Path,
     base: Path,
-    suffix: str,
+    suffixes: str | tuple[str, ...],
     exclude_globs: list[str] | None = None,
+    include_tests: bool = False,
 ) -> Iterable[Path]:
     globs = exclude_globs or []
     for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
         dirnames[:] = [
             d for d in sorted(dirnames)
-            if d not in EXCLUDED_DIRS and not d.endswith(".egg-info")
+            if not _is_skipped_dir(d, include_tests) and not _is_this_skill(Path(dirpath) / d)
         ]
         for fname in sorted(filenames):
-            if not fname.endswith(suffix):
+            if not fname.endswith(suffixes):
                 continue
             fpath = Path(dirpath) / fname
             if fpath.is_symlink() or not _is_within(fpath, root):
@@ -173,7 +250,7 @@ def load_repo_config(repo_root: Path) -> RepoConfig:
     if cfg_path.is_symlink() or not _is_within(cfg_path, repo_root):
         raise ValueError(".docs-drift.json must be a regular file inside --repo")
     try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid .docs-drift.json: {exc}") from exc
     if not isinstance(raw, dict):
@@ -205,16 +282,6 @@ def load_repo_config(repo_root: Path) -> RepoConfig:
         ignore=set(ignore),
         lang=lang,
     )
-
-
-def _extract_string_list(node: ast.AST) -> list[str]:
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return [
-            elt.value
-            for elt in node.elts
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-        ]
-    return []
 
 
 def _first_doc_line(doc: str | None, max_len: int = 140) -> str:
@@ -290,192 +357,315 @@ def _decorator_name(dec: ast.AST) -> tuple[str, str]:
     return "", ""
 
 
-def _extract_cli_from_call(call: ast.Call) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str]:
-    """Extract (flags_with_help, subcommands_with_help, prog_name) from an AST Call."""
-    flags: list[tuple[str, str]] = []
-    subcmds: list[tuple[str, str]] = []
-    prog = ""
-
-    func_name = ""
+def _called_name(call: ast.Call) -> str:
     if isinstance(call.func, ast.Attribute):
-        func_name = call.func.attr
-    elif isinstance(call.func, ast.Name):
-        func_name = call.func.id
+        return call.func.attr
+    return call.func.id if isinstance(call.func, ast.Name) else ""
 
-    help_text = _get_kw_str(call, "help")
 
-    if func_name in {"ArgumentParser", "Typer"}:
-        prog = _get_kw_str(call, "prog") or _get_kw_str(call, "name")
+def _is_hidden(call: ast.Call) -> bool:
+    """True for options the author deliberately left out of --help."""
+    for kw in call.keywords:
+        if kw.arg == "hidden" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+            return True
+        if kw.arg == "help" and ast.unparse(kw.value).split(".")[-1] == "SUPPRESS":
+            return True
+    return False
 
-    if func_name in {"add_argument", "option", "Option"}:
-        for arg in call.args:
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                if arg.value.startswith("--") and len(arg.value) > 2:
-                    flags.append((arg.value, help_text))
-        # Typer also supports param_decls or string flags in Option("--flag")
-    elif func_name == "add_parser":
-        if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
-            subcmds.append((call.args[0].value, help_text))
-        else:
-            name = _get_kw_str(call, "name")
-            if name:
-                subcmds.append((name, help_text))
 
-    return flags, subcmds, prog
+def _add_flag(
+    inv: CodeInventory, names: list[str], negatives: list[str], rel: str, line: int, help_text: str, hidden: bool
+) -> None:
+    """Register one option. Documenting any of its spellings is enough."""
+    if not names or hidden:
+        inv.optional_flags.update(names + negatives)
+        return
+    primary, *rest = names
+    inv.optional_flags.update(rest + negatives)
+    inv.cli_flags.setdefault(primary, rel)
+    inv.flag_aliases.setdefault(primary, set()).update(rest + negatives)
+    inv.flag_meta.setdefault(primary, {"line": line, "help": help_text, "location": rel})
+
+
+def _extract_flags(call: ast.Call, rel: str, inv: CodeInventory) -> None:
+    names: list[str] = []
+    negatives: list[str] = []
+    for arg in call.args:
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            # Click and Typer write on/off switches as "--shout/--no-shout".
+            on, _, off = arg.value.partition("/")
+            names += [on.strip()] if on.strip().startswith("--") and len(on.strip()) > 2 else []
+            negatives += [off.strip()] if off.strip().startswith("--") else []
+    if not names and not negatives:
+        return
+    for kw in call.keywords:
+        if kw.arg == "action" and ast.unparse(kw.value).split(".")[-1] == "BooleanOptionalAction":
+            negatives += [f"--no-{name[2:]}" for name in names]
+    _add_flag(inv, names, negatives, rel, call.lineno, _get_kw_str(call, "help"), _is_hidden(call))
+
+
+def _typer_marker(arg: ast.arg, default: ast.expr | None) -> ast.Call | None:
+    """Return the typer.Option()/Argument() call attached to a parameter, if any."""
+    candidates: list[ast.AST] = [default] if default is not None else []
+    if isinstance(arg.annotation, ast.Subscript) and isinstance(arg.annotation.slice, ast.Tuple):
+        candidates += arg.annotation.slice.elts
+    for node in candidates:
+        if isinstance(node, ast.Call) and _called_name(node) in {"Option", "Argument"}:
+            return node
+    return None
+
+
+def _extract_typer_params(func: ast.FunctionDef | ast.AsyncFunctionDef, rel: str, inv: CodeInventory) -> None:
+    """Typer turns parameters with a default into --options named after the parameter."""
+    positional = list(func.args.posonlyargs) + list(func.args.args)
+    padding = [None] * (len(positional) - len(func.args.defaults))
+    pairs = list(zip(positional, padding + list(func.args.defaults)))
+    pairs += list(zip(func.args.kwonlyargs, func.args.kw_defaults))
+    for arg, default in pairs:
+        marker = _typer_marker(arg, default)
+        if marker is None and default is None:
+            continue  # a positional argument
+        if marker is not None:
+            explicit = any(
+                isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("-") for a in marker.args
+            )
+            if _called_name(marker) == "Argument" or explicit:
+                continue
+        stem = arg.arg.replace("_", "-")
+        is_bool = arg.annotation is not None and re.search(r"\bbool\b", ast.unparse(arg.annotation))
+        _add_flag(
+            inv,
+            [f"--{stem}"],
+            [f"--no-{stem}"] if is_bool else [],
+            rel,
+            arg.lineno,
+            _get_kw_str(marker, "help") if marker else "",
+            _is_hidden(marker) if marker else False,
+        )
+
+
+def _all_entries(node: ast.AST | None) -> list[tuple[str, int]]:
+    """Names and lines from an `__all__` value, including `[...] + [...]`."""
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return [(e.value, e.lineno) for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _all_entries(node.left) + _all_entries(node.right)
+    return []
+
+
+def _module_statements(body: list[ast.stmt]) -> Iterable[ast.stmt]:
+    """Yield module-level statements, looking inside if/try/with blocks."""
+    for node in body:
+        yield node
+        for attr in ("body", "orelse", "finalbody"):
+            if isinstance(node, (ast.If, ast.Try, ast.With)):
+                yield from _module_statements(getattr(node, attr, []))
+        for handler in getattr(node, "handlers", []):
+            yield from _module_statements(handler.body)
+
+
+def _add_exports(entries: list[tuple[str, int]], rel: str, inv: CodeInventory, public: bool) -> None:
+    inv.has_dunder_all.add(rel)
+    if not public:
+        inv.internal_exports.setdefault(rel, []).extend(entries)
+        inv.all_public_defs.update(sym for sym, _ in entries)
+        return
+    for sym, line in entries:
+        if not sym.startswith("_"):
+            inv.exports.setdefault(sym, rel)
+            inv.export_lines.setdefault(sym, line)
+            inv.all_public_defs.add(sym)
 
 
 def _parse_python_source(
-    source: str,
-    rel: str,
-    inv: CodeInventory,
-    is_pkg_init: bool = False,
-    pkg_name_hint: str | None = None,
+    source: str, rel: str, inv: CodeInventory, pkg_name_hint: str | None = None, public: bool = True
 ) -> None:
-    """Parse a single Python source string into CodeInventory."""
+    """Parse a single Python source string into CodeInventory.
+
+    pkg_name_hint is the name users import. public says whether `__all__` here is the public API.
+    """
     try:
         tree = ast.parse(source, filename=rel)
-    except SyntaxError:
+    except (SyntaxError, ValueError) as exc:
+        inv.unscanned.append(f"{rel} ({getattr(exc, 'msg', None) or exc})")
         return
 
-    if is_pkg_init and pkg_name_hint:
+    path = Path(rel)
+    is_init = path.name == "__init__.py"
+    inv.all_public_defs.add(path.parent.name if is_init else path.stem)
+    if pkg_name_hint:
         inv.packages.add(pkg_name_hint)
-        inv.cli_progs.add(pkg_name_hint)
-    elif pkg_name_hint:
-        inv.packages.add(pkg_name_hint)
+        if is_init:
+            inv.cli_progs.add(pkg_name_hint)
 
-    for node in tree.body:
+    for node in _module_statements(tree.body):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if not node.name.startswith("_"):
-                inv.all_public_defs.add(node.name)
-                sig = _format_signature(node)
-                doc = _first_doc_line(ast.get_docstring(node))
-                inv.symbol_meta[node.name] = {
-                    "line": node.lineno,
+            if node.name == "__getattr__" and pkg_name_hint:
+                inv.dynamic_packages.add(pkg_name_hint)
+            if node.name.startswith("_"):
+                continue
+            inv.all_public_defs.add(node.name)
+            sig = _format_signature(node)
+            doc = _first_doc_line(ast.get_docstring(node))
+            inv.symbol_meta[node.name] = {"line": node.lineno, "signature": sig, "doc": doc, "location": rel}
+            if node.name in inv.func_params:
+                inv.ambiguous_funcs.add(node.name)
+            else:
+                args = node.args
+                inv.func_params[node.name] = {
+                    "params": {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs]},
+                    "has_var_kw": args.kwarg is not None,
                     "signature": sig,
-                    "doc": doc,
+                    "line": node.lineno,
                     "location": rel,
                 }
-                params = {
-                    a.arg for a in (list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs))
-                }
-                has_var_kw = node.args.kwarg is not None
-                if node.name in inv.func_params:
-                    inv.ambiguous_funcs.add(node.name)
-                else:
-                    inv.func_params[node.name] = {
-                        "params": params,
-                        "has_var_kw": has_var_kw,
-                        "signature": sig,
-                        "line": node.lineno,
-                        "location": rel,
-                        "doc": doc,
-                    }
         elif isinstance(node, ast.ClassDef):
             if not node.name.startswith("_"):
                 inv.all_public_defs.add(node.name)
                 inv.symbol_meta.setdefault(
                     node.name,
-                    {
-                        "line": node.lineno,
-                        "signature": "",
-                        "doc": _first_doc_line(ast.get_docstring(node)),
-                        "location": rel,
-                    },
+                    {"line": node.lineno, "signature": "", "doc": _first_doc_line(ast.get_docstring(node)), "location": rel},
                 )
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "__all__":
-                    for sym in _extract_string_list(node.value):
-                        if not sym.startswith("_"):
-                            inv.exports.setdefault(sym, rel)
-                            inv.all_public_defs.add(sym)
-                            inv.symbol_meta.setdefault(
-                                sym, {"line": node.lineno, "signature": "", "doc": "", "location": rel}
-                            )
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and node.target.id == "__all__" and node.value:
-                for sym in _extract_string_list(node.value):
-                    if not sym.startswith("_"):
-                        inv.exports.setdefault(sym, rel)
-                        inv.all_public_defs.add(sym)
-                        inv.symbol_meta.setdefault(
-                            sym, {"line": node.lineno, "signature": "", "doc": "", "location": rel}
-                        )
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names = {n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)}
+            if "__all__" in names:
+                _add_exports(_all_entries(node.value), rel, inv, public)
+                # `__all__ += core.__all__` makes core's names public too.
+                for ref in ast.walk(node.value) if is_init and node.value else []:
+                    if isinstance(ref, ast.Attribute) and ref.attr == "__all__":
+                        module = ast.unparse(ref.value).replace(".", "/")
+                        inv.reexports.setdefault(rel, set()).add(module)
+            inv.module_vars.update(names)
+            inv.all_public_defs.update(n for n in names if not n.startswith("_"))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if is_init and isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+                inv.star_reexports.setdefault(rel, set()).add((node.module or "").replace(".", "/"))
+            for alias in node.names:
+                if alias.name != "*":
+                    inv.all_public_defs.add((alias.asname or alias.name).split(".")[0])
+                elif pkg_name_hint and isinstance(node, ast.ImportFrom) and not node.level:
+                    inv.star_imports.append((pkg_name_hint, (node.module or "").split(".")[0]))
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            call = node.value
+            if call.args and ast.unparse(call.func) in {"__all__.append", "__all__.extend"}:
+                arg = call.args[0]
+                single = isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                _add_exports([(arg.value, arg.lineno)] if single else _all_entries(arg), rel, inv, public)
 
+    uses_typer = re.search(r"^\s*(?:import|from)\s+typer\b", source, re.M) is not None
     for subnode in ast.walk(tree):
         if isinstance(subnode, ast.Call):
-            flags, subcmds, prog = _extract_cli_from_call(subnode)
-            if prog:
-                inv.cli_progs.add(prog)
-            for flag, help_text in flags:
-                inv.cli_flags.setdefault(flag, rel)
-                inv.flag_meta.setdefault(
-                    flag, {"line": subnode.lineno, "help": help_text, "location": rel}
-                )
-            for cmd, help_text in subcmds:
-                inv.cli_subcommands.setdefault(cmd, rel)
-                inv.subcommand_meta.setdefault(
-                    cmd, {"line": subnode.lineno, "help": help_text, "location": rel}
-                )
+            func_name = _called_name(subnode)
+            if func_name in {"ArgumentParser", "Typer"}:
+                prog = _get_kw_str(subnode, "prog") or _get_kw_str(subnode, "name")
+                if prog:
+                    inv.cli_progs.add(prog)
+                    inv.knows_progs = True
+            elif func_name in {"add_argument", "add_option", "addoption", "option", "Option"}:
+                _extract_flags(subnode, rel, inv)
+            elif func_name == "add_parser":
+                first = subnode.args[0] if subnode.args else None
+                literal = isinstance(first, ast.Constant) and isinstance(first.value, str)
+                _add_subcommand(inv, first.value if literal else _get_kw_str(subnode, "name"), rel, subnode.lineno, _get_kw_str(subnode, "help"))
+            elif func_name == "add_command" and subnode.args and isinstance(subnode.args[0], (ast.Name, ast.Attribute)):
+                inv.added_commands.add(ast.unparse(subnode.args[0]).split(".")[-1])
         elif isinstance(subnode, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in subnode.decorator_list:
                 base, attr = _decorator_name(dec)
+                if uses_typer and attr in {"command", "callback"} and base != "click":
+                    _extract_typer_params(subnode, rel, inv)
                 if attr == "command":
                     cmd_name = ""
-                    if isinstance(dec, ast.Call) and dec.args:
-                        first = dec.args[0]
+                    if isinstance(dec, ast.Call):
+                        first = dec.args[0] if dec.args else None
                         if isinstance(first, ast.Constant) and isinstance(first.value, str):
                             cmd_name = first.value
-                    if not cmd_name and isinstance(dec, ast.Call):
-                        cmd_name = _get_kw_str(dec, "name")
-                    if not cmd_name:
-                        cmd_name = subnode.name.replace("_", "-")
-                    doc = _first_doc_line(ast.get_docstring(subnode))
-                    inv.cli_subcommands.setdefault(cmd_name, rel)
-                    inv.subcommand_meta.setdefault(
-                        cmd_name, {"line": subnode.lineno, "help": doc, "location": rel}
-                    )
+                        cmd_name = cmd_name or _get_kw_str(dec, "name")
+                    cmd_name = cmd_name or subnode.name.replace("_", "-")
+                    entry = (cmd_name, rel, subnode.lineno, _first_doc_line(ast.get_docstring(subnode)))
+                    if base in {"", "click"}:
+                        # A bare @click.command() is the whole program unless a group adds it.
+                        inv.standalone_commands[subnode.name] = entry
+                    else:
+                        _add_subcommand(inv, *entry)
                 elif attr == "group":
                     inv.cli_progs.add(subnode.name.replace("_", "-"))
 
 
+def _add_subcommand(inv: CodeInventory, cmd: str, rel: str, line: int, help_text: str) -> None:
+    if cmd:
+        inv.cli_subcommands.setdefault(cmd, rel)
+        inv.subcommand_meta.setdefault(cmd, {"line": line, "help": help_text, "location": rel})
+
+
 def _parse_package_json_data(raw: dict, rel: str, inv: CodeInventory) -> None:
     """Extract package.json exports and bin entries into CodeInventory."""
-    pkg_name = raw.get("name")
-    if isinstance(pkg_name, str) and pkg_name:
-        short = pkg_name.split("/")[-1]
-        inv.packages.add(short)
+    name = raw.get("name") if isinstance(raw.get("name"), str) else ""
+    short = name.split("/")[-1]
+    if short:
+        inv.js_packages.add(short)
         inv.cli_progs.add(short)
 
+    def add(sym: str, doc: str) -> None:
+        inv.exports.setdefault(sym, rel)
+        inv.export_lines.setdefault(sym, 1)
+        inv.all_public_defs.add(sym)
+        inv.symbol_meta.setdefault(sym, {"line": 1, "signature": "", "doc": doc, "location": rel})
+
     bin_field = raw.get("bin")
-    if isinstance(bin_field, str) and isinstance(pkg_name, str) and pkg_name:
-        cmd = pkg_name.split("/")[-1]
-        inv.cli_progs.add(cmd)
-        inv.exports.setdefault(cmd, rel)
-        inv.all_public_defs.add(cmd)
-        inv.symbol_meta.setdefault(cmd, {"line": 1, "signature": "", "doc": "package.json bin", "location": rel})
-    elif isinstance(bin_field, dict):
-        for cmd in bin_field:
-            if isinstance(cmd, str) and not cmd.startswith("_"):
-                inv.cli_progs.add(cmd)
-                inv.exports.setdefault(cmd, rel)
-                inv.all_public_defs.add(cmd)
-                inv.symbol_meta.setdefault(cmd, {"line": 1, "signature": "", "doc": "package.json bin", "location": rel})
+    commands = [short] if isinstance(bin_field, str) and short else list(bin_field) if isinstance(bin_field, dict) else []
+    for cmd in commands:
+        if not cmd.startswith("_"):
+            inv.cli_progs.add(cmd)
+            inv.knows_progs = True
+            add(cmd, "package.json bin")
 
     exports_field = raw.get("exports")
-    if isinstance(exports_field, dict):
-        for exp_key in exports_field:
-            if not isinstance(exp_key, str):
-                continue
-            if exp_key == ".":
-                continue
-            clean = exp_key.lstrip("./")
-            if clean and not clean.startswith("_"):
-                inv.exports.setdefault(clean, rel)
-                inv.all_public_defs.add(clean)
-                inv.symbol_meta.setdefault(
-                    clean, {"line": 1, "signature": "", "doc": f"package.json export '{exp_key}'", "location": rel}
-                )
+    for key in exports_field if isinstance(exports_field, dict) else []:
+        # Conditions ("import"), patterns and the manifest itself are not documented entry points.
+        if not key.startswith("./") or "*" in key or key == "./package.json":
+            continue
+        clean = key[2:]
+        if clean and not clean.startswith("_"):
+            add(clean, f"package.json export '{key}'")
+            inv.js_specifiers[clean] = f"{name}/{clean}"
+
+
+def _publish_reexports(inv: CodeInventory) -> None:
+    """Make an internal module's `__all__` public when its package's __init__ re-exports it."""
+    for init in inv.reexports.keys() | inv.star_reexports.keys():
+        modules = set(inv.reexports.get(init, ()))
+        if init not in inv.has_dunder_all:
+            modules |= inv.star_reexports.get(init, set())
+        folder = Path(init).parent.as_posix()
+        for module in filter(None, modules):
+            for rel in list(inv.internal_exports):
+                stem = rel.removesuffix(".py").removesuffix("/__init__")
+                if stem == f"{folder}/{module}" or f"/{stem}".endswith(f"/{module}") and "/" in module:
+                    _add_exports(inv.internal_exports.pop(rel), rel, inv, public=True)
+
+
+def _read_script_names(folder: Path) -> set[str]:
+    """Command names declared in pyproject.toml, setup.cfg or setup.py."""
+    names: set[str] = set()
+    for file_name in ("pyproject.toml", "setup.cfg", "setup.py"):
+        path = folder / file_name
+        try:
+            text = path.read_text(encoding="utf-8-sig") if path.is_file() and not path.is_symlink() else ""
+        except (OSError, UnicodeDecodeError):
+            continue
+        if file_name == "pyproject.toml":
+            # tomllib needs Python 3.11, and only the keys of two simple tables matter here.
+            for table in re.findall(r"^\[(?:project|tool\.poetry)\.scripts\]\s*$(.*?)(?=^\[|\Z)", text, re.M | re.S):
+                names.update(re.findall(r"^\s*[\"']?([\w.-]+)[\"']?\s*=", table, re.M))
+        elif "console_scripts" in text:
+            names.update(re.findall(r"([\w.-]+)\s*=\s*[\w.]+:[\w.]+", text))
+    return names
+
+
+def _is_helper(rel: Path) -> bool:
+    return rel.name in HELPER_FILES if len(rel.parts) == 1 else rel.parts[0] in HELPER_DIRS
 
 
 def scan_python_code(
@@ -485,22 +675,62 @@ def scan_python_code(
     lang: str = "auto",
 ) -> CodeInventory:
     inv = CodeInventory()
+
+    def is_package(folder: Path) -> bool:
+        return folder != repo_root and (folder / "__init__.py").is_file()
+
     if lang in {"auto", "python"}:
-        for py_file in _iter_files(repo_root, src_dir, ".py", exclude_globs):
-            rel = py_file.relative_to(repo_root).as_posix()
+        names = _read_script_names(repo_root) | _read_script_names(src_dir)
+        inv.cli_progs |= names
+        inv.knows_progs = bool(names)
+        has_package = any(
+            is_package(folder) and folder.name not in HELPER_DIRS and not _is_skipped_dir(folder.name)
+            for parent in (repo_root, repo_root / "src") if parent.is_dir()
+            for folder in parent.iterdir()
+        )
+        product = [
+            p for p in _iter_files(repo_root, src_dir, ".py", exclude_globs)
+            if not (src_dir == repo_root and has_package and _is_helper(p.relative_to(repo_root)))
+        ]
+        for py_file in product:
+            rel_path = py_file.relative_to(repo_root)
+            rel = rel_path.as_posix()
             try:
-                source = py_file.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError):
+                source = py_file.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as exc:
+                inv.unscanned.append(f"{rel} ({type(exc).__name__})")
                 continue
 
-            is_init = py_file.name == "__init__.py" and py_file.parent != repo_root
+            folder = py_file.parent
+            is_init = py_file.name == "__init__.py"
             pkg_hint = None
-            if is_init:
-                pkg_hint = py_file.parent.name
-            elif py_file.parent == src_dir and py_file.stem not in {"setup", "conftest"}:
+            if is_init and is_package(folder) and not is_package(folder.parent):
+                pkg_hint = folder.name  # a subpackage can't be imported by its own name
+            elif folder == src_dir and not is_init and py_file.name not in HELPER_FILES:
                 pkg_hint = py_file.stem
+            is_private = any(p.startswith("_") for p in rel_path.parts[:-1]) or (rel_path.name[0] == "_" and not is_init)
+            public = not is_private and (is_init or not is_package(folder))
+            _parse_python_source(source, rel, inv, pkg_name_hint=pkg_hint, public=public)
+            if is_init and re.search(r"^def __getattr__\b", source, re.M):
+                top = folder
+                while is_package(top.parent):
+                    top = top.parent
+                inv.dynamic_packages.add(top.name)
 
-            _parse_python_source(source, rel, inv, is_pkg_init=is_init, pkg_name_hint=pkg_hint)
+        # Contributor docs may mention flags of helper scripts, so know them without requiring docs.
+        seen = set(product)
+        helpers = CodeInventory()
+        for py_file in _iter_files(repo_root, repo_root, ".py", exclude_globs, include_tests=True):
+            rel_path = py_file.relative_to(repo_root)
+            if py_file in seen or not (_is_helper(rel_path) or TEST_DIRS & set(rel_path.parts[:-1])):
+                continue
+            try:
+                _parse_python_source(py_file.read_text(encoding="utf-8-sig"), rel_path.as_posix(), helpers)
+            except (OSError, UnicodeDecodeError):
+                continue
+        inv.optional_flags |= helpers.optional_flags | helpers.cli_flags.keys()
+        inv.optional_subcommands |= helpers.cli_subcommands.keys()
+        _publish_reexports(inv)
 
     if lang in {"auto", "js"}:
         for base in dict.fromkeys([repo_root, src_dir]):
@@ -510,13 +740,68 @@ def scan_python_code(
                 if exclude_globs and _is_excluded(rel, exclude_globs):
                     continue
                 try:
-                    raw = json.loads(pkg_json.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    raw = json.loads(pkg_json.read_text(encoding="utf-8-sig"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    inv.unscanned.append(f"{rel} ({type(exc).__name__})")
                     continue
                 if isinstance(raw, dict):
                     _parse_package_json_data(raw, rel, inv)
 
+    for func_name in inv.added_commands & inv.standalone_commands.keys():
+        _add_subcommand(inv, *inv.standalone_commands[func_name])
+    # `from third_party import *` adds names that can't be seen here.
+    inv.dynamic_packages.update(pkg for pkg, source_root in inv.star_imports if source_root not in inv.packages)
     return inv
+
+
+def _names_in_code(code: str) -> set[str]:
+    """Names that a short piece of inline code documents."""
+    names = {m.group(1) for m in re.finditer(r"([A-Za-z_]\w*)\s*\(", code)}
+    names.update(m.group(1) for m in re.finditer(r"\b(?:class|def|function)\s+([A-Za-z_]\w*)", code))
+    if re.fullmatch(r"[@\w./-]+", code):
+        names.update({code, code.removeprefix("./")})
+        parts = code.split(".")
+        if all(re.fullmatch(r"[A-Za-z_][\w-]*", p) for p in parts) and parts[-1].lower() not in FILE_EXTENSIONS:
+            names.update(parts)
+            names.update(p.replace("-", "_") for p in parts)
+    return names
+
+
+_PROMPT = re.compile(r"^\s*(?:\([^)]*\)\s*)?[$>%]\s+")  # `$ `, `> ` or `(.venv)$ `
+
+
+def _command_words(segment: str, progs: set[str]) -> tuple[list[str], list[str]]:
+    """Split a command line into leading wrappers (`uvx`, `python -m`) and the command itself."""
+    words = _PROMPT.sub("", segment).split()
+    wrappers: list[str] = []
+    while words and words[0] not in progs and (words[0] in COMMAND_PREFIXES or re.match(r"[A-Z_]+=", words[0])):
+        wrappers.append(words.pop(0))
+    return wrappers, words
+
+
+def _is_foreign_command(segment: str, progs: set[str], knows_progs: bool) -> bool:
+    """True when a command line runs some other tool, such as `pytest --cov`."""
+    wrappers, words = _command_words(segment, progs)
+    if not words or words[0].startswith("-"):
+        return any(w in FOREIGN_TOOLS for w in wrappers)
+    command = words[0].split("/")[-1]
+    if command in progs or command.endswith(".py"):
+        return False
+    if command in FOREIGN_TOOLS or any(w in FOREIGN_TOOLS for w in wrappers):
+        return True
+    # Once the project's own command names are known, any other name is another tool.
+    return knows_progs and re.fullmatch(r"[A-Za-z][\w.-]*", command) is not None
+
+
+def _mentions_foreign_tool(segment: str, progs: set[str]) -> bool:
+    """Looser check for config examples, such as `run: pytest --cov` in YAML."""
+    words = {w.split("/")[-1] for w in re.findall(r"[\w@./-]+", segment)}
+    return not words & progs and bool(words & FOREIGN_TOOLS)
+
+
+def _is_distinctive(word: str) -> bool:
+    """CamelCase and snake_case words are code names even without backticks."""
+    return "_" in word.strip("_") or re.search(r"[a-z][A-Z]|[A-Z]{2}[a-z]", word) is not None
 
 
 def scan_markdown_docs(
@@ -527,271 +812,344 @@ def scan_markdown_docs(
     extra_ignores: set[str] | None = None,
 ) -> DocInventory:
     inv = DocInventory()
-    if extra_ignores:
-        inv.ignored_tokens.update(extra_ignores)
+    inv.ignored_tokens.update(extra_ignores or ())
 
     doc_paths: list[Path] = []
-    for candidate in ("README.md", "readme.md"):
-        readme = repo_root / candidate
-        if readme.is_file() and not readme.is_symlink() and _is_within(readme, repo_root):
-            rel = readme.relative_to(repo_root).as_posix()
-            if not (exclude_globs and _is_excluded(rel, exclude_globs)):
+    for readme in sorted(repo_root.iterdir()):
+        if readme.name.lower() == "readme.md" and readme.is_file() and not readme.is_symlink():
+            if not (exclude_globs and _is_excluded(readme.name, exclude_globs)):
                 doc_paths.append(readme)
-            break
 
     target_docs = docs_dir if docs_dir is not None else (repo_root / "docs")
     if target_docs.is_dir() and _is_within(target_docs, repo_root):
-        for md_file in _iter_files(repo_root, target_docs, ".md", exclude_globs):
-            if md_file not in doc_paths:
-                doc_paths.append(md_file)
-
-    progs = code_inv.cli_progs | code_inv.packages
+        doc_paths += [p for p in _iter_files(repo_root, target_docs, ".md", exclude_globs) if p not in doc_paths]
 
     for md_path in doc_paths:
         rel = md_path.relative_to(repo_root).as_posix()
         try:
-            text = md_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            text = md_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            inv.unscanned.append(f"{rel} ({type(exc).__name__})")
             continue
         inv.files.append(rel)
+        _scan_document(text, rel, code_inv, inv)
 
-        for match in IGNORE_PATTERN.finditer(text):
-            for tok in re.split(r"[\s,]+", match.group(1).strip()):
-                if tok:
-                    inv.ignored_tokens.add(tok)
+    suffixes = tuple(LOOSE_DOC_SUFFIXES)
+    loose = [p for p in sorted(repo_root.iterdir()) if p.is_file() and not p.is_symlink() and p.suffix in LOOSE_DOC_SUFFIXES and p.stem.lower() == "readme"]
+    if target_docs.is_dir() and _is_within(target_docs, repo_root):
+        loose += _iter_files(repo_root, target_docs, suffixes, exclude_globs)
+    for path in loose:
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            inv.unscanned.append(f"{rel} ({type(exc).__name__})")
+            continue
+        inv.loose_files.append(rel)
+        inv.text += text + "\n"
+        inv.loose_words.update(re.findall(r"[A-Za-z_][\w-]*", text))
+        inv.documented_flags.update(f"--{m.group(2).rstrip('-')}" for m in FLAG_PATTERN.finditer(text))
 
-        for match in BACKTICK_IDENT_PATTERN.finditer(text):
-            tok = match.group(1)
-            inv.mentioned_symbols.add(tok)
-            inv.mentioned_symbols.add(tok.replace("-", "_"))
-
-        for match in IMPORT_REF_PATTERN.finditer(text):
-            pkg_root = match.group(1).split(".")[0]
-            if pkg_root in code_inv.packages:
-                for raw_sym in match.group(2).split(","):
-                    sym = raw_sym.strip().split(" as ")[0].strip()
-                    if sym and sym != "*" and not sym.startswith("_"):
-                        inv.mentioned_symbols.add(sym)
-                        inv.explicit_pkg_refs.setdefault(sym, rel)
-
-        for match in ATTR_REF_PATTERN.finditer(text):
-            pkg_name, sym = match.group(1), match.group(2)
-            if pkg_name in code_inv.packages and not sym.startswith("_"):
-                inv.mentioned_symbols.add(sym)
-                inv.explicit_pkg_refs.setdefault(sym, rel)
-
-        for match in FLAG_PATTERN.finditer(text):
-            flag = match.group(1)
-            if flag not in COMMON_NON_APP_FLAGS:
-                inv.documented_flags.setdefault(flag, rel)
-
-        # Parse fenced code blocks for Python calls and shell CLI subcommands
-        lines = text.splitlines()
-        in_fence = False
-        fence_lang = ""
-        fence_start = 0
-        fence_lines: list[str] = []
-
-        for idx, line in enumerate(lines, start=1):
-            if not in_fence:
-                m_start = FENCE_START_PATTERN.match(line)
-                if m_start:
-                    in_fence = True
-                    fence_lang = m_start.group(1).lower()
-                    fence_start = idx + 1
-                    fence_lines = []
-                else:
-                    # Also check inline backtick CLI invocations like `acme deploy`
-                    for inline_m in re.finditer(r"`([a-zA-Z0-9_-]+)\s+([a-z][a-z0-9_-]*)(?:\s|`)", line):
-                        prog, subcmd = inline_m.group(1), inline_m.group(2)
-                        if prog in progs and not subcmd.startswith("-"):
-                            inv.documented_subcommands.setdefault(subcmd, rel)
-            else:
-                if FENCE_END_PATTERN.match(line):
-                    block = "\n".join(fence_lines)
-                    if fence_lang in PYTHON_LANGS:
-                        _extract_python_calls(block, rel, fence_start, code_inv.packages, inv.python_calls)
-                    elif fence_lang in SHELL_LANGS:
-                        for bline in fence_lines:
-                            stripped = bline.strip().lstrip("$").strip()
-                            parts = stripped.split()
-                            if len(parts) >= 2 and parts[0] in progs:
-                                cand = parts[1]
-                                if re.match(r"^[a-z][a-z0-9_-]*$", cand):
-                                    inv.documented_subcommands.setdefault(cand, rel)
-                    in_fence = False
-                else:
-                    fence_lines.append(line)
-
+    for match in AUTODOC_PATTERN.finditer(inv.text):
+        inv.autodoc_modules.add(match.group(1))
+        inv.mentioned_symbols.add(match.group(1).split(".")[-1])
+    inv.cli_autodoc = CLI_AUTODOC_PATTERN.search(inv.text) is not None
     return inv
 
 
-def _extract_python_calls(
-    block: str,
-    rel: str,
-    start_line: int,
-    packages: set[str],
-    out_calls: list[dict],
-) -> None:
-    try:
-        tree = ast.parse(block)
-    except SyntaxError:
-        return
+def _scan_document(text: str, rel: str, code_inv: CodeInventory, inv: DocInventory) -> None:
+    progs = code_inv.cli_progs | code_inv.packages
+    history = is_history(rel)
+    inv.text += text + "\n"
+    inv.mentioned_symbols.update(w for w in re.findall(r"[A-Za-z_]\w*", text) if _is_distinctive(w))
+
+    for match in IGNORE_PATTERN.finditer(text):
+        inv.ignored_tokens.update(tok for tok in re.split(r"[\s,]+", match.group(1).strip()) if tok)
+
+    # Same length as the original, so offsets still map to line numbers.
+    joined = text.replace("\\\n", "  ")
+    for match in IMPORT_REF_PATTERN.finditer(joined):
+        package = match.group(1).split(".")[0]
+        if package not in code_inv.packages:
+            continue
+        names = re.sub(r"#[^\n]*", "", match.group(2) if match.group(2) is not None else match.group(3))
+        for index, part in enumerate(names.split(",")):
+            found = re.match(r"\s*([A-Za-z_]\w*)\s*(as\s+\w+)?\s*[.;]?\s*$", part)
+            if not found and index == 0:
+                found = re.match(r"\s*([A-Za-z_]\w*)", part)
+            if not found:
+                if part.strip():
+                    break  # prose after the import, not another name
+                continue
+            sym = found.group(1)
+            inv.mentioned_symbols.add(sym)
+            if not history and not sym.startswith("_") and package not in code_inv.dynamic_packages:
+                inv.explicit_pkg_refs.setdefault(sym, (rel, text.count("\n", 0, match.start()) + 1))
+
+    def add_flags(segment: str, number: int, foreign: bool = False) -> None:
+        for match in FLAG_PATTERN.finditer(segment):
+            name = match.group(2).rstrip("-")
+            for flag in ([f"--{name}", f"--no-{name}"] if match.group(1) else [f"--{name}"]):
+                if flag in COMMON_NON_APP_FLAGS:
+                    continue
+                inv.documented_flags.add(flag)
+                if not foreign and not history:
+                    inv.flag_refs.setdefault(flag, (rel, number))
+
+    def add_command(segment: str, number: int) -> None:
+        _, words = _command_words(segment, progs)
+        if words and words[0] in progs:
+            inv.mentioned_symbols.add(words[0])
+            if len(words) > 1 and re.fullmatch(r"[a-z][a-z0-9_-]*", words[1]):
+                if history:
+                    inv.nested_words.add(words[1])
+                else:
+                    inv.documented_subcommands.setdefault(words[1], (rel, number))
+                # `acme remote add` also documents the nested command `add`.
+                if len(words) > 2:
+                    inv.nested_words.add(words[2])
+
+    prose, fences = split_markdown(text)
+    for number, line in prose:
+        add_flags(strip_code_spans(line), number)
+        heading = re.match(r"^\s*#{1,6}\s+(.*?)\s*#*\s*$", line)
+        if heading and re.fullmatch(r"(?:(?:class|def|function)\s+)?[\w.]+(?:\(.*\).*)?", heading.group(1)):
+            inv.mentioned_symbols |= _names_in_code(heading.group(1))
+        for span in code_spans(line):
+            inv.mentioned_symbols |= _names_in_code(span)
+            add_flags(span, number, _is_foreign_command(span, progs, code_inv.knows_progs))
+            add_command(span, number)
+            ref = re.match(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)(\(|$)", span)
+            if not ref or ref.group(2).startswith("_"):
+                continue
+            package, sym, call = ref.groups()
+            is_file_name = not call and sym.lower() in FILE_EXTENSIONS
+            # `app.run` usually means the object named `app`, not the module app.py.
+            is_object = package in code_inv.module_vars or package in code_inv.dynamic_packages
+            if package in code_inv.packages and not is_file_name and not is_object and not history:
+                inv.explicit_pkg_refs.setdefault(sym, (rel, number))
+
+    for fence in fences:
+        if fence.lang in PYTHON_LANGS:
+            tree, _ = parse_python_fence(fence)
+            if tree is not None and not history:
+                _extract_python_calls(tree, rel, fence.start, code_inv.packages, inv)
+        foreign = False
+        # In a terminal session with `$` prompts, the lines without one are output.
+        has_prompts = any(_PROMPT.match(line) for line in fence.lines)
+        for number, line in enumerate(fence.lines, start=fence.start):
+            for segment in re.split(r"&&|\|\||[;|]", line):
+                # A trailing backslash carries the command over to the next line.
+                if fence.lang in SHELL_LANGS:
+                    runs_other_tool = _is_foreign_command(segment, progs, code_inv.knows_progs)
+                else:
+                    runs_other_tool = _mentions_foreign_tool(segment, progs)
+                foreign = runs_other_tool or (foreign and segment.lstrip().startswith("-"))
+                add_flags(segment, number, foreign)
+                if fence.lang in SHELL_LANGS:
+                    if not has_prompts or _PROMPT.match(line):
+                        add_command(segment, number)
+                    foreign = foreign and line.rstrip().endswith(("\\", "`"))
+
+
+def _extract_python_calls(tree: ast.Module, rel: str, start_line: int, packages: set[str], inv: DocInventory) -> None:
+    # Names the example defines itself or imports from elsewhere are not this repo's functions.
+    local: set[str] = set()
     for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local.add(node.name)
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] not in packages:
+            local.update(a.asname or a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            local.update(a.asname for a in node.names if a.asname)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in packages:
+            inv.mentioned_symbols.add(node.attr)
         if not isinstance(node, ast.Call):
             continue
         func_name = ""
-        if isinstance(node.func, ast.Name):
+        if isinstance(node.func, ast.Name) and node.func.id not in local:
             func_name = node.func.id
         elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             if node.func.value.id in packages:
                 func_name = node.func.attr
         if not func_name:
             continue
+        inv.mentioned_symbols.add(func_name)
         kwargs = [kw.arg for kw in node.keywords if kw.arg is not None]
         if kwargs:
-            out_calls.append(
-                {
-                    "func": func_name,
-                    "kwargs": kwargs,
-                    "location": rel,
-                    "line": start_line + node.lineno - 1,
-                }
+            inv.python_calls.append(
+                {"func": func_name, "kwargs": kwargs, "location": rel, "line": start_line + node.lineno - 1}
             )
 
 
-def get_changed_files_since(repo_root: Path, git_ref: str) -> list[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--name-only", f"{git_ref}..HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return []
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+def run_git(repo_root: Path, *args: str, stdin: bytes | None = None) -> bytes | None:
+    """Run git and return stdout, or None when git is missing or the command fails."""
+    try:
+        proc = subprocess.run(["git", "-C", str(repo_root), *args], input=stdin, capture_output=True, check=False)
+    except OSError:
+        return None
+    return proc.stdout if proc.returncode == 0 else None
 
 
-def scan_git_ref_inventory(
-    repo_root: Path,
-    src_dir: Path,
-    git_ref: str,
-    exclude_globs: list[str] | None = None,
-    lang: str = "auto",
-) -> CodeInventory:
-    """Build a CodeInventory at a historical git ref using git cat-file --batch."""
-    verify = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{git_ref}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify.returncode != 0:
-        raise ValueError(f"Invalid git ref for --since: {git_ref}")
-
-    ls_proc = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-tree", "-r", "--name-only", git_ref],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if ls_proc.returncode != 0:
+def materialize_ref(repo_root: Path, git_ref: str, dest: Path) -> set[str]:
+    """Write the scannable files of git_ref into dest and return every path that existed there."""
+    if git_ref.startswith("-") or run_git(repo_root, "rev-parse", "--verify", "--quiet", f"{git_ref}^{{commit}}") is None:
+        raise ValueError(f"Invalid git ref: {git_ref}")
+    listing = run_git(repo_root, "ls-tree", "-r", "-z", git_ref)
+    if listing is None:
         raise ValueError(f"Failed to list files at git ref: {git_ref}")
 
-    src_rel = src_dir.relative_to(repo_root).as_posix()
-    globs = exclude_globs or []
-    target_paths: list[str] = []
-
-    for line in ls_proc.stdout.splitlines():
-        rel = line.strip()
+    known = {"."}
+    wanted: list[tuple[str, str]] = []
+    for entry in listing.decode("utf-8", errors="replace").split("\0"):
+        meta, _, rel = entry.partition("\t")
         if not rel:
             continue
-        parts = Path(rel).parts
-        if any(p in EXCLUDED_DIRS or p.endswith(".egg-info") for p in parts[:-1]):
-            continue
-        if globs and _is_excluded(rel, globs):
-            continue
-        is_py = lang in {"auto", "python"} and rel.endswith(".py")
-        is_pkg = lang in {"auto", "js"} and Path(rel).name == "package.json"
-        if not (is_py or is_pkg):
-            continue
-        if src_rel != "." and is_py and not (rel == src_rel or rel.startswith(f"{src_rel}/")):
-            continue
-        target_paths.append(rel)
+        path = Path(rel)
+        known.add(rel)
+        known.update(p.as_posix() for p in path.parents)
+        mode, _, sha = meta.split()
+        scannable = path.suffix in {".py", ".md", *LOOSE_DOC_SUFFIXES} or path.name.lower() in {
+            "package.json", "readme.md", "pyproject.toml", "setup.cfg",
+        }
+        if mode.startswith("100") and scannable and not any(_is_skipped_dir(p, include_tests=True) for p in path.parts[:-1]):
+            wanted.append((sha, rel))
 
-    inv = CodeInventory()
-    if not target_paths:
-        return inv
-
-    batch_input = "\n".join(f"{git_ref}:{p}" for p in target_paths) + "\n"
-    cat_proc = subprocess.run(
-        ["git", "-C", str(repo_root), "cat-file", "--batch"],
-        input=batch_input.encode("utf-8"),
-        capture_output=True,
-        check=False,
-    )
-    if cat_proc.returncode != 0:
-        return inv
-
-    data = cat_proc.stdout
+    data = run_git(repo_root, "cat-file", "--batch", stdin="".join(f"{sha}\n" for sha, _ in wanted).encode())
+    if data is None:
+        raise ValueError(f"Failed to read files at git ref: {git_ref}")
     offset = 0
-    for rel in target_paths:
-        nl = data.find(b"\n", offset)
-        if nl == -1:
-            break
-        header = data[offset:nl].decode("utf-8", errors="replace").strip()
-        offset = nl + 1
-        if header.endswith(" missing"):
+    for _, rel in wanted:
+        newline = data.index(b"\n", offset)
+        header = data[offset:newline].split()
+        offset = newline + 1
+        if header[-1] == b"missing":
             continue
-        header_parts = header.split()
-        if len(header_parts) < 3:
-            break
-        size = int(header_parts[-1])
-        blob = data[offset : offset + size]
-        offset += size + 1  # skip trailing newline after blob
+        size = int(header[-1])
+        target = dest / rel
+        if _is_within(target, dest):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data[offset : offset + size])
+        offset += size + 1
+    return known
 
-        try:
-            content = blob.decode("utf-8")
-        except UnicodeDecodeError:
+
+def get_changed_files_since(repo_root: Path, git_ref: str) -> list[str]:
+    out = run_git(repo_root, "diff", "--name-only", "-z", f"{git_ref}..HEAD")
+    return [p for p in (out or b"").decode("utf-8", errors="replace").split("\0") if p]
+
+
+def _compare(code_inv: CodeInventory, doc_inv: DocInventory) -> dict[str, list[DriftItem]]:
+    """List every disagreement between the code and the docs."""
+    found: dict[str, list[DriftItem]] = {kind: [] for kind in RULE_META}
+    ignored = doc_inv.ignored_tokens
+
+    def add(kind: str, token: str, location: str, message: str, line: int | None, hint: str) -> None:
+        rule_id, severity = RULE_META[kind]
+        found[kind].append(DriftItem(kind, token, location, message, rule_id, severity, line, hint))
+
+    def is_autodocumented(rel: str) -> bool:
+        module = rel.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
+        return any(f".{module}".endswith(f".{target}") for target in doc_inv.autodoc_modules)
+
+    def removal_hint(token: str, location: str) -> str:
+        return f"Remove `{token}` from {location} or add `<!-- docs-drift-ignore: {token} -->`."
+
+    for sym, rel in sorted(code_inv.exports.items()):
+        specifier = code_inv.js_specifiers.get(sym)
+        if sym in ignored or sym in doc_inv.mentioned_symbols or sym in doc_inv.loose_words:
             continue
+        if (specifier and specifier in doc_inv.text) or is_autodocumented(rel):
+            continue
+        meta = code_inv.symbol_meta.get(sym, {})
+        doc = meta.get("doc", "")
+        # A re-exported symbol is defined in another file, so use the line in `__all__`.
+        line = meta["line"] if meta.get("location") == rel else code_inv.export_lines.get(sym)
+        add(
+            "missing_from_docs", sym, rel,
+            f"Exported symbol `{sym}` in {rel} is not documented in README/docs.", line,
+            f"Document `{sym}{meta.get('signature', '')}`" + (f" — {doc}" if doc else ""),
+        )
 
-        if rel.endswith(".py"):
-            p = Path(rel)
-            is_init = p.name == "__init__.py" and len(p.parts) > 1
-            pkg_hint = p.parent.name if is_init else (p.stem if p.parent.as_posix() == src_rel and p.stem not in {"setup", "conftest"} else None)
-            _parse_python_source(content, rel, inv, is_pkg_init=is_init, pkg_name_hint=pkg_hint)
-        elif Path(rel).name == "package.json":
-            try:
-                raw = json.loads(content)
-            except json.JSONDecodeError:
+    for sym, (rel, line) in sorted(doc_inv.explicit_pkg_refs.items()):
+        if sym not in ignored and sym not in code_inv.all_public_defs:
+            add(
+                "stale_in_docs", sym, rel,
+                f"Documented symbol `{sym}` in {rel} does not exist in source.", line, removal_hint(sym, rel),
+            )
+
+    for flag, rel in sorted(code_inv.cli_flags.items()) if not doc_inv.cli_autodoc else []:
+        spellings = {flag} | code_inv.flag_aliases.get(flag, set())
+        if spellings & ignored or flag in COMMON_NON_APP_FLAGS or spellings & doc_inv.documented_flags:
+            continue
+        meta = code_inv.flag_meta.get(flag, {})
+        help_text = meta.get("help", "")
+        add(
+            "cli_flag_missing", flag, rel,
+            f"CLI flag `{flag}` defined in {rel} is missing from README/docs.", meta.get("line"),
+            f"Document `{flag}`" + (f" ({help_text})" if help_text else ""),
+        )
+
+    if code_inv.cli_flags:
+        for flag, (rel, line) in sorted(doc_inv.flag_refs.items()):
+            if flag not in ignored and flag not in code_inv.cli_flags and flag not in code_inv.optional_flags:
+                add(
+                    "cli_flag_stale", flag, rel,
+                    f"Documented CLI flag `{flag}` in {rel} is not defined in code.", line, removal_hint(flag, rel),
+                )
+
+    for cmd, rel in sorted(code_inv.cli_subcommands.items()) if not doc_inv.cli_autodoc else []:
+        spellings = {cmd, cmd.replace("-", "_")}
+        documented = (
+            doc_inv.mentioned_symbols | doc_inv.nested_words | doc_inv.loose_words | doc_inv.documented_subcommands.keys()
+        )
+        if cmd in ignored or spellings & documented:
+            continue
+        meta = code_inv.subcommand_meta.get(cmd, {})
+        help_text = meta.get("help", "")
+        add(
+            "cli_subcommand_missing", cmd, rel,
+            f"CLI subcommand `{cmd}` defined in {rel} is missing from README/docs.", meta.get("line"),
+            f"Document subcommand `{cmd}`" + (f" ({help_text})" if help_text else ""),
+        )
+
+    if code_inv.cli_subcommands:
+        known = {c.replace("_", "-") for c in code_inv.cli_subcommands.keys() | code_inv.optional_subcommands}
+        for cmd, (rel, line) in sorted(doc_inv.documented_subcommands.items()):
+            if cmd not in ignored and cmd.replace("_", "-") not in known:
+                add(
+                    "cli_subcommand_stale", cmd, rel,
+                    f"Documented CLI subcommand `{cmd}` in {rel} is not defined in code.", line, removal_hint(cmd, rel),
+                )
+
+    seen: set[tuple[str, str, int]] = set()
+    for call in doc_inv.python_calls:
+        fname = call["func"]
+        fmeta = code_inv.func_params.get(fname)
+        if fmeta is None or fname in code_inv.ambiguous_funcs or fmeta["has_var_kw"]:
+            continue
+        for kw in call["kwargs"]:
+            tok = f"{fname}({kw}=...)"
+            key = (tok, call["location"], call["line"])
+            if kw in fmeta["params"] or tok in ignored or kw in ignored or key in seen:
                 continue
-            if isinstance(raw, dict):
-                _parse_package_json_data(raw, rel, inv)
+            seen.add(key)
+            add(
+                "kwarg_drift", tok, call["location"],
+                f"Documented call `{tok}` in {call['location']}:{call['line']} does not match `{fname}{fmeta['signature']}`.",
+                call["line"],
+                f"Update call to match `{fname}{fmeta['signature']}` in {fmeta['location']}:{fmeta['line']}.",
+            )
+    return found
 
-    return inv
 
-
-def _make_item(
-    kind: str,
-    token: str,
-    location: str,
-    message: str,
-    line: int | None = None,
-    hint: str = "",
-    introduced: str | None = None,
-) -> DriftItem:
-    rule_id, severity = RULE_META[kind]
-    return DriftItem(
-        kind=kind,
-        token=token,
-        location=location,
-        message=message,
-        rule_id=rule_id,
-        severity=severity,
-        line=line,
-        hint=hint,
-        introduced=introduced,
-    )
+def _identity(item: DriftItem) -> tuple[str, ...]:
+    """Match a finding across two versions even if code or docs moved."""
+    if item.kind == "kwarg_drift":
+        return (item.kind, item.token, item.location)
+    return (item.kind, item.token)
 
 
 def collect_drift(
@@ -801,216 +1159,70 @@ def collect_drift(
     since_ref: str | None = None,
     new_only: bool = False,
     lang: str | None = None,
+    base_root: Path | None = None,
 ) -> dict:
+    """Scan repo_root. With since_ref, label each finding by whether that ref already had it.
+
+    base_root may point at an existing materialize_ref() snapshot of since_ref.
+    """
     root = repo_root.resolve()
     if not root.is_dir():
         raise ValueError(f"--repo does not exist or is not a directory: {repo_root}")
 
     cfg = load_repo_config(root)
-    eff_src = src_dir if src_dir is not None else (Path(cfg.src_dir) if cfg.src_dir else None)
+    eff_src = src_dir if src_dir is not None else Path(cfg.src_dir or ".")
     eff_docs = docs_dir if docs_dir is not None else (Path(cfg.docs_dir) if cfg.docs_dir else None)
     eff_lang = lang if lang is not None else cfg.lang
 
-    resolved_src = (root / eff_src).resolve() if eff_src else root
-    resolved_docs = (root / eff_docs).resolve() if eff_docs else None
-
-    if not _is_within(resolved_src, root) or not resolved_src.is_dir():
+    if not _is_within(root / eff_src, root) or not (root / eff_src).is_dir():
         raise ValueError("--src-dir must be an existing directory inside --repo")
-    if resolved_docs is not None and not _is_within(resolved_docs, root):
+    if eff_docs is not None and not _is_within(root / eff_docs, root):
         raise ValueError("--docs-dir must stay inside --repo")
 
-    code_inv = scan_python_code(root, resolved_src, cfg.exclude, eff_lang)
-    doc_inv = scan_markdown_docs(root, resolved_docs, code_inv, cfg.exclude, cfg.ignore)
-    base_inv = (
-        scan_git_ref_inventory(root, resolved_src, since_ref, cfg.exclude, eff_lang)
-        if since_ref
-        else None
-    )
+    def scan(base: Path) -> tuple[CodeInventory, DocInventory]:
+        code = scan_python_code(base, (base / eff_src).resolve(), cfg.exclude, eff_lang)
+        docs = (base / eff_docs).resolve() if eff_docs else None
+        return code, scan_markdown_docs(base, docs, code, cfg.exclude, cfg.ignore)
 
-    categories: dict[str, list[DriftItem]] = {
-        "missing_from_docs": [],
-        "stale_in_docs": [],
-        "cli_flag_missing": [],
-        "cli_flag_stale": [],
-        "cli_subcommand_missing": [],
-        "cli_subcommand_stale": [],
-        "kwarg_drift": [],
-    }
+    code_inv, doc_inv = scan(root)
+    categories = _compare(code_inv, doc_inv)
+    base_docs: list[str] = []
+    pre_existing = 0
 
-    for sym, rel in sorted(code_inv.exports.items()):
-        if sym in doc_inv.ignored_tokens:
-            continue
-        if sym not in doc_inv.mentioned_symbols:
-            meta = code_inv.symbol_meta.get(sym, {})
-            sig = meta.get("signature", "")
-            doc = meta.get("doc", "")
-            hint = f"Document `{sym}{sig}`" + (f" — {doc}" if doc else "")
-            intro = None
-            if base_inv is not None:
-                intro = "pre_existing" if sym in base_inv.exports else "new_in_release"
-            categories["missing_from_docs"].append(
-                _make_item(
-                    "missing_from_docs",
-                    sym,
-                    rel,
-                    f"Exported symbol `{sym}` in {rel} is not documented in README/docs.",
-                    line=meta.get("line"),
-                    hint=hint,
-                    introduced=intro,
-                )
-            )
+    if since_ref:
+        # Run the same comparison on the old version. Whatever it already reports isn't new.
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = (base_root or Path(tmp)).resolve()
+            if base_root is None:
+                materialize_ref(root, since_ref, snapshot)
+            base_code, base_doc_inv = scan(snapshot)
+        base_docs = base_doc_inv.files
+        old = {_identity(i) for items in _compare(base_code, base_doc_inv).values() for i in items}
+        for items in categories.values():
+            for item in items:
+                item.introduced = "pre_existing" if _identity(item) in old else "new_in_release"
+                pre_existing += item.introduced == "pre_existing"
+                # The old version had it, so this isn't some other tool's flag: it was removed or renamed.
+                removed = base_code.cli_flags if item.kind == "cli_flag_stale" else base_code.cli_subcommands
+                if item.kind in {"cli_flag_stale", "cli_subcommand_stale"} and item.token in removed:
+                    item.severity = "error"
+        if new_only:
+            categories = {k: [i for i in v if i.introduced == "new_in_release"] for k, v in categories.items()}
 
-    for sym, rel in sorted(doc_inv.explicit_pkg_refs.items()):
-        if sym in doc_inv.ignored_tokens:
-            continue
-        if sym not in code_inv.all_public_defs:
-            intro = None
-            if base_inv is not None:
-                intro = "pre_existing" if sym not in base_inv.all_public_defs else "new_in_release"
-            categories["stale_in_docs"].append(
-                _make_item(
-                    "stale_in_docs",
-                    sym,
-                    rel,
-                    f"Documented symbol `{sym}` in {rel} does not exist in source.",
-                    hint=f"Remove `{sym}` from {rel} or add `<!-- docs-drift-ignore: {sym} -->`.",
-                    introduced=intro,
-                )
-            )
+    notes = [f"Skipped, could not be read: {entry}" for entry in code_inv.unscanned + doc_inv.unscanned]
+    if doc_inv.loose_files:
+        notes.append(
+            f"{len(doc_inv.loose_files)} .rst/.mdx/.adoc files were only searched for names. "
+            "Stale names, examples and links in them were not checked."
+        )
+    if doc_inv.cli_autodoc:
+        notes.append("The docs generate CLI help automatically, so undocumented flags and subcommands were not reported.")
+    if not doc_inv.files and not doc_inv.loose_files:
+        notes.append("No README.md or docs/*.md found.")
+    if not (code_inv.exports or code_inv.cli_flags or code_inv.cli_subcommands):
+        notes.append("Nothing to check: no __all__ exports, package.json entry points, CLI flags or subcommands found.")
 
-    for flag, rel in sorted(code_inv.cli_flags.items()):
-        if flag in doc_inv.ignored_tokens or flag in COMMON_NON_APP_FLAGS:
-            continue
-        if flag not in doc_inv.documented_flags:
-            meta = code_inv.flag_meta.get(flag, {})
-            help_text = meta.get("help", "")
-            hint = f"Document `{flag}`" + (f" ({help_text})" if help_text else "")
-            intro = None
-            if base_inv is not None:
-                intro = "pre_existing" if flag in base_inv.cli_flags else "new_in_release"
-            categories["cli_flag_missing"].append(
-                _make_item(
-                    "cli_flag_missing",
-                    flag,
-                    rel,
-                    f"CLI flag `{flag}` defined in {rel} is missing from README/docs.",
-                    line=meta.get("line"),
-                    hint=hint,
-                    introduced=intro,
-                )
-            )
-
-    if code_inv.cli_flags:
-        for flag, rel in sorted(doc_inv.documented_flags.items()):
-            if flag in doc_inv.ignored_tokens:
-                continue
-            if flag not in code_inv.cli_flags:
-                intro = None
-                if base_inv is not None:
-                    intro = "pre_existing" if (base_inv.cli_flags and flag not in base_inv.cli_flags) else "new_in_release"
-                categories["cli_flag_stale"].append(
-                    _make_item(
-                        "cli_flag_stale",
-                        flag,
-                        rel,
-                        f"Documented CLI flag `{flag}` in {rel} is not defined in code.",
-                        hint=f"Remove `{flag}` from {rel} or add `<!-- docs-drift-ignore: {flag} -->`.",
-                        introduced=intro,
-                    )
-                )
-
-    for cmd, rel in sorted(code_inv.cli_subcommands.items()):
-        if cmd in doc_inv.ignored_tokens:
-            continue
-        cmd_alt = cmd.replace("-", "_")
-        if (
-            cmd not in doc_inv.documented_subcommands
-            and cmd_alt not in doc_inv.documented_subcommands
-            and cmd not in doc_inv.mentioned_symbols
-            and cmd_alt not in doc_inv.mentioned_symbols
-        ):
-            meta = code_inv.subcommand_meta.get(cmd, {})
-            help_text = meta.get("help", "")
-            hint = f"Document subcommand `{cmd}`" + (f" ({help_text})" if help_text else "")
-            intro = None
-            if base_inv is not None:
-                intro = "pre_existing" if cmd in base_inv.cli_subcommands else "new_in_release"
-            categories["cli_subcommand_missing"].append(
-                _make_item(
-                    "cli_subcommand_missing",
-                    cmd,
-                    rel,
-                    f"CLI subcommand `{cmd}` defined in {rel} is missing from README/docs.",
-                    line=meta.get("line"),
-                    hint=hint,
-                    introduced=intro,
-                )
-            )
-
-    if code_inv.cli_subcommands:
-        known_cmds = set(code_inv.cli_subcommands) | {c.replace("-", "_") for c in code_inv.cli_subcommands}
-        for cmd, rel in sorted(doc_inv.documented_subcommands.items()):
-            if cmd in doc_inv.ignored_tokens:
-                continue
-            if cmd not in known_cmds and cmd.replace("_", "-") not in known_cmds:
-                intro = None
-                if base_inv is not None:
-                    base_cmds = set(base_inv.cli_subcommands) | {c.replace("-", "_") for c in base_inv.cli_subcommands}
-                    intro = "pre_existing" if (base_cmds and cmd not in base_cmds) else "new_in_release"
-                categories["cli_subcommand_stale"].append(
-                    _make_item(
-                        "cli_subcommand_stale",
-                        cmd,
-                        rel,
-                        f"Documented CLI subcommand `{cmd}` in {rel} is not defined in code.",
-                        hint=f"Remove `{cmd}` from {rel} or add `<!-- docs-drift-ignore: {cmd} -->`.",
-                        introduced=intro,
-                    )
-                )
-
-    seen_kwarg_issues: set[tuple[str, str, int]] = set()
-    for call in doc_inv.python_calls:
-        fname = call["func"]
-        if fname in code_inv.ambiguous_funcs or fname not in code_inv.func_params:
-            continue
-        fmeta = code_inv.func_params[fname]
-        if fmeta["has_var_kw"]:
-            continue
-        for kw in call["kwargs"]:
-            tok = f"{fname}({kw}=...)"
-            if tok in doc_inv.ignored_tokens or kw in doc_inv.ignored_tokens:
-                continue
-            if kw not in fmeta["params"]:
-                key = (tok, call["location"], call["line"])
-                if key in seen_kwarg_issues:
-                    continue
-                seen_kwarg_issues.add(key)
-                intro = None
-                if base_inv is not None:
-                    base_f = base_inv.func_params.get(fname)
-                    if base_f and not base_f["has_var_kw"] and kw not in base_f["params"]:
-                        intro = "pre_existing"
-                    else:
-                        intro = "new_in_release"
-                categories["kwarg_drift"].append(
-                    _make_item(
-                        "kwarg_drift",
-                        tok,
-                        call["location"],
-                        f"Documented call `{tok}` in {call['location']}:{call['line']} does not match `{fname}{fmeta['signature']}`.",
-                        line=call["line"],
-                        hint=f"Update call to match `{fname}{fmeta['signature']}` in {fmeta['location']}:{fmeta['line']}.",
-                        introduced=intro,
-                    )
-                )
-
-    if new_only and since_ref:
-        for k in categories:
-            categories[k] = [i for i in categories[k] if i.introduced == "new_in_release"]
-
-    all_items = [item for items in categories.values() for item in items]
-    total = len(all_items)
-
+    total = sum(len(v) for v in categories.values())
     summary = {
         "exports_checked": len(code_inv.exports),
         "cli_flags_checked": len(code_inv.cli_flags),
@@ -1019,19 +1231,19 @@ def collect_drift(
         "total_drift": total,
         "status": "PASS" if total == 0 else "DRIFT_DETECTED",
     }
-    if since_ref:
-        summary["new_in_release"] = sum(1 for i in all_items if i.introduced == "new_in_release")
-        summary["pre_existing"] = sum(1 for i in all_items if i.introduced == "pre_existing")
-
     result = {
         "repo": root.name,
-        "packages_detected": sorted(code_inv.packages),
+        "packages_detected": sorted(code_inv.packages | code_inv.js_packages),
         "docs_scanned": doc_inv.files,
+        "notes": notes,
         "summary": summary,
         "drift": {k: [asdict(i) for i in v] for k, v in categories.items()},
     }
     if since_ref:
+        summary["new_in_release"] = sum(i.introduced == "new_in_release" for v in categories.values() for i in v)
+        summary["pre_existing"] = pre_existing
         result["since_ref"] = since_ref
+        result["base_docs_scanned"] = base_docs
         result["changed_files_since"] = get_changed_files_since(root, since_ref)
     return result
 
@@ -1047,6 +1259,7 @@ def format_markdown(report: dict) -> str:
         f"- **Total drift items:** {s['total_drift']}",
         "",
     ]
+    lines.extend(f"> {note}" for note in report["notes"])
     if s["total_drift"] == 0:
         lines.append("No documentation drift detected.")
         return "\n".join(lines)

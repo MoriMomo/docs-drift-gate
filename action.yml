@@ -6,6 +6,10 @@ inputs:
     description: "Subcommand to run (audit or check)"
     required: false
     default: "audit"
+  base:
+    description: "Git ref for audit to compare with (default: the PR base, or the latest tag)"
+    required: false
+    default: ""
   format:
     description: "Output format (text, json, md)"
     required: false
@@ -24,9 +28,15 @@ runs:
         python-version: "3.11"
     - name: Run docs-drift
       shell: bash
+      # Inputs go through the environment so they can't inject shell code.
+      env:
+        COMMAND: ${{ inputs.command }}
+        BASE: ${{ inputs.base }}
+        FORMAT: ${{ inputs.format }}
+        FAIL_ON_WARNINGS: ${{ inputs.fail-on-warnings }}
+        ACTION_PATH: ${{ github.action_path }}
       run: |
-        ARGS="${{ inputs.command }} --format ${{ inputs.format }}"
-        if [ "${{ inputs.fail-on-warnings }}" = "true" ]; then
-          ARGS="$ARGS --fail-on-warnings"
-        fi
-        python "${{ github.action_path }}/scripts/docs_drift.py" $ARGS
+        args=("$COMMAND" --format "$FORMAT")
+        if [ -n "$BASE" ] && [ "$COMMAND" = "audit" ]; then args+=(--base "$BASE"); fi
+        if [ "$FAIL_ON_WARNINGS" = "true" ]; then args+=(--fail-on-warnings); fi
+        python "$ACTION_PATH/scripts/docs_drift.py" "${args[@]}"

@@ -3,7 +3,7 @@
 
 Subcommands:
   check (default)  Scan repository for docs drift and validate Markdown links/code
-  audit            Gate PR/release on newly introduced drift vs base branch or tag
+  audit            Gate PR/release on newly introduced drift vs base branch or release tag
   init             Detect project layout and generate .docs-drift.json
   agent install    Install docs-drift-gate skill into detected coding agents
   schema           Print machine-readable CLI schema (commands, flags, exit codes)
@@ -14,17 +14,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
-import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from collect_drift import collect_drift  # noqa: E402
-from verify_patch import _load_baseline, format_verdict_markdown, validate_markdown_docs  # noqa: E402
+from collect_drift import collect_drift, materialize_ref, run_git  # noqa: E402
+from markdown_docs import doc_error_key, validate_markdown_docs  # noqa: E402
+from verify_patch import format_verdict_markdown, load_baseline  # noqa: E402
 
 SKILL_ROOT = SCRIPTS_DIR.parent
 SUBCOMMANDS = {"check", "audit", "init", "agent", "schema"}
@@ -48,27 +50,56 @@ def _enrich_drift(drift: dict[str, list[dict]]) -> dict[str, list[dict]]:
     return enriched
 
 
-def _detect_audit_base(repo_root: Path) -> str | None:
-    """Auto-detect base ref for `audit` (origin/main, main, master, or latest tag)."""
-    for ref in ("origin/main", "main", "master"):
-        proc = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", "HEAD", ref],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
+def _git_line(repo_root: Path, *args: str) -> str:
+    return (run_git(repo_root, *args) or b"").decode("utf-8", errors="replace").strip()
 
-    tag_proc = subprocess.run(
-        ["git", "-C", str(repo_root), "describe", "--tags", "--abbrev=0"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if tag_proc.returncode == 0 and tag_proc.stdout.strip():
-        return tag_proc.stdout.strip()
-    return None
+
+def _detect_audit_base(repo_root: Path) -> str | None:
+    """Pick what `audit` compares with.
+
+    On a feature branch or a pull request: the point where it left the default branch.
+    On the default branch or a tag: the previous release tag, because comparing the
+    default branch with itself would always pass.
+    Returns None when there is nothing to compare with.
+    """
+    head = _git_line(repo_root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if not head:
+        return None
+
+    branch = _git_line(repo_root, "symbolic-ref", "--quiet", "--short", "HEAD")  # empty when detached
+    remote_default = _git_line(repo_root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+    default_names = {"main", "master", remote_default.removeprefix("origin/")} - {""}
+    if branch not in default_names:
+        pr_base = os.environ.get("GITHUB_BASE_REF", "")
+        candidates = [f"origin/{pr_base}" if pr_base else "", remote_default, "origin/main", "origin/master", "main", "master"]
+        for ref in filter(None, candidates):
+            merge_base = _git_line(repo_root, "merge-base", "HEAD", ref)
+            # A detached HEAD at the merge base is a checked-out tag or default branch.
+            if merge_base and (branch or merge_base != head):
+                return merge_base
+
+    tag = _git_line(repo_root, "describe", "--tags", "--abbrev=0")
+    if tag and _git_line(repo_root, "rev-parse", f"{tag}^{{commit}}") == head:
+        # HEAD is the release itself. Unless there are local edits, compare with the one before it.
+        if not _git_line(repo_root, "status", "--porcelain"):
+            tag = _git_line(repo_root, "describe", "--tags", "--abbrev=0", "HEAD^") or tag
+    return tag or None
+
+
+def _rerun_command(args: argparse.Namespace, mode: str) -> str:
+    """Build a command that works from the current folder, however this tool was started."""
+    script = Path(__file__).resolve().as_posix()
+    started_as_script = Path(sys.argv[0]).name == Path(__file__).name
+    parts = [f'{Path(sys.executable).stem} "{script}"' if started_as_script else "docs-drift", mode]
+    if args.repo != ".":
+        parts.append(f'--repo "{Path(args.repo).as_posix()}"')
+    if mode == "audit" and args.base:
+        parts.append(f'--base "{args.base}"')
+    if getattr(args, "baseline", None):
+        parts.append(f'--baseline "{Path(args.baseline).as_posix()}"')
+    if args.fail_on_warnings:
+        parts.append("--fail-on-warnings")
+    return " ".join([*parts, "--format md"])
 
 
 def _configure_safe_stdio() -> None:
@@ -148,6 +179,7 @@ def _format_text_report(verdict: dict, quiet: bool = False) -> str:
             lines.append(f"  {red}{err['location']}:{err['line']}{reset}  {err['message']}")
         lines.append("")
 
+    lines.extend(f"{yellow}note:{reset} {note}" for note in verdict.get("notes", []))
     rem = verdict["remaining_drift"]
     err_count = len(doc_errs)
     if verdict["gate"] == "PASS":
@@ -158,7 +190,7 @@ def _format_text_report(verdict: dict, quiet: bool = False) -> str:
     else:
         extra = ""
         if verdict.get("excluded_pre_existing"):
-            extra = f" (excluded {verdict['excluded_pre_existing']} pre-existing; run `docs-drift check` for all)"
+            extra = f" (excluded {verdict['excluded_pre_existing']} pre-existing; run `check` for all)"
         lines.append(f"{red}{fail_mark} FAIL{reset} {dash} {rem} drift findings, {err_count} doc errors{extra}")
 
     return "\n".join(lines)
@@ -168,37 +200,51 @@ def _run_scan(args: argparse.Namespace, mode: str) -> int:
     repo_root = Path(args.repo)
     base_ref = None
     excluded_pre = 0
+    old_doc_errors: set[tuple[str, str, str]] = set()
+    extra_notes: list[str] = []
 
-    if mode == "audit":
+    if mode == "audit" and repo_root.is_dir():
         base_ref = args.base or _detect_audit_base(repo_root.resolve())
-        if base_ref:
-            full_report = collect_drift(repo_root=repo_root, since_ref=base_ref, new_only=False)
-            excluded_pre = full_report["summary"].get("pre_existing", 0)
-            report = collect_drift(repo_root=repo_root, since_ref=base_ref, new_only=True)
-        else:
-            report = collect_drift(repo_root=repo_root)
+        if base_ref is None:
+            extra_notes.append("No branch point or release tag to compare with, so this was a full scan.")
+
+    if base_ref:
+        root = repo_root.resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp).resolve()
+            known_paths = materialize_ref(root, base_ref, snapshot)
+            report = collect_drift(repo_root=root, since_ref=base_ref, new_only=True, base_root=snapshot)
+            base_errors = validate_markdown_docs(snapshot, report["base_docs_scanned"], known_paths)
+        old_doc_errors = {doc_error_key(e) for e in base_errors}
+        excluded_pre = report["summary"]["pre_existing"]
     else:
         report = collect_drift(repo_root=repo_root)
 
+    all_doc_errors = validate_markdown_docs(repo_root, report["docs_scanned"])
+
     if getattr(args, "save_baseline", None):
         out_path = Path(args.save_baseline)
+        report["doc_validation_errors"] = all_doc_errors
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        count = report["summary"]["total_drift"] + len(all_doc_errors)
         if args.format == "json":
-            print(json.dumps({"saved_baseline": str(out_path), "total_drift": report["summary"]["total_drift"]}, indent=2))
+            print(json.dumps({"saved_baseline": str(out_path), "total_findings": count}, indent=2))
         else:
-            print(f"Saved baseline ({report['summary']['total_drift']} findings) to {out_path}")
+            print(f"Saved baseline ({count} findings) to {out_path}")
         return 0
 
-    doc_errors = validate_markdown_docs(repo_root, report["docs_scanned"])
-
     baseline_count = None
+    drift_out = report["drift"]
     if getattr(args, "baseline", None):
-        baseline_fps, baseline_count = _load_baseline(Path(args.baseline))
-        drift_out: dict[str, list[dict]] = {}
-        for cat, items in report["drift"].items():
-            drift_out[cat] = [i for i in items if (i["kind"], i["token"], i["location"]) not in baseline_fps]
-    else:
-        drift_out = report["drift"]
+        known_drift, old_doc_errors, baseline_count = load_baseline(Path(args.baseline))
+        drift_out = {
+            cat: [i for i in items if (i["kind"], i["token"], i["location"]) not in known_drift]
+            for cat, items in report["drift"].items()
+        }
+
+    doc_errors = [e for e in all_doc_errors if doc_error_key(e) not in old_doc_errors]
+    if base_ref:
+        excluded_pre += len(all_doc_errors) - len(doc_errors)
 
     enriched_drift = _enrich_drift(drift_out)
     all_items = [i for items in enriched_drift.values() for i in items]
@@ -207,9 +253,9 @@ def _run_scan(args: argparse.Namespace, mode: str) -> int:
 
     next_steps = []
     if not passed:
-        next_steps.append("docs-drift check --format md")
+        next_steps.append(_rerun_command(args, mode))
     elif mode == "audit" and excluded_pre > 0:
-        next_steps.append("docs-drift check")
+        next_steps.append(_rerun_command(args, "check"))
 
     verdict: dict = {
         "kind": mode,
@@ -218,6 +264,7 @@ def _run_scan(args: argparse.Namespace, mode: str) -> int:
         "blocking_drift": len(blocking_items),
         "doc_validation_errors": doc_errors,
         "docs_scanned": report["docs_scanned"],
+        "notes": extra_notes + report["notes"],
         "summary": report["summary"],
         "drift": enriched_drift,
         "next_steps": next_steps,
@@ -288,7 +335,7 @@ def _cmd_agent_install(args: argparse.Namespace) -> int:
             dst_sub = dest / sub
             if dst_sub.exists():
                 shutil.rmtree(dst_sub)
-            shutil.copytree(src_sub, dst_sub)
+            shutil.copytree(src_sub, dst_sub, ignore=shutil.ignore_patterns("__pycache__"))
 
     if args.format == "json":
         print(json.dumps({"dry_run": args.dry_run, "installed_to": installed}, indent=2))

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docs-drift-gate"
-version = "0.2.0"
+version = "0.3.0"
 description = "Catch documentation drift before tagging a release or merging a PR."
 readme = "README.md"
 license = {text = "MIT"}
@@ -12,7 +12,16 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-docs-drift = "docs_drift.cli:main"
+docs-drift = "docs_drift_gate.cli:main"
+docs-drift-gate = "docs_drift_gate.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["docs_drift_gate", "docs_drift_gate._skill"]
+
+# _skill is this repository's root: SKILL.md, scripts/ and references/.
+[tool.setuptools.package-dir]
+docs_drift_gate = "src/docs_drift_gate"
+"docs_drift_gate._skill" = "."
+
+[tool.setuptools.package-data]
+"docs_drift_gate._skill" = ["SKILL.md", "scripts/*.py", "references/*.md"]

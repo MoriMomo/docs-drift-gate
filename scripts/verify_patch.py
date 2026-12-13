@@ -1,134 +1,50 @@
 #!/usr/bin/env python3
-"""Deterministic verification gate for docs-drift-gate.
+"""Finish gate: load baselines, format verdicts, and re-run the scan.
 
-Re-runs collect_drift on the repository, validates Markdown relative links and
-Python fenced code blocks, supports --baseline regression gating, and emits
-JSON or PR-ready Markdown verdicts.
+`docs_drift.py check` is the main entry point. This script stays for callers that
+need --src-dir, --docs-dir or --since.
 
 Exit codes:
-  0: PASS (zero remaining/new drift and zero doc validation errors)
-  1: FAIL (drift or doc validation errors remain)
+  0: PASS (no blocking drift and no doc validation errors)
+  1: FAIL
   2: Invalid repository, arguments, config, or baseline file
 """
 
 from __future__ import annotations
 
 import argparse
-import ast
 import json
-import re
 import sys
 from pathlib import Path
 
-from collect_drift import FENCE_END_PATTERN, FENCE_START_PATTERN, PYTHON_LANGS, _is_within, collect_drift
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-MD_LINK_PATTERN = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-EXTERNAL_PREFIXES = ("http://", "https://", "mailto:", "tel:", "data:")
-
-
-def validate_markdown_docs(repo_root: Path, docs_scanned: list[str]) -> list[dict]:
-    """Validate relative local links and Python fenced code blocks in scanned docs."""
-    root = repo_root.resolve()
-    errors: list[dict] = []
-
-    for rel in docs_scanned:
-        md_path = (root / rel).resolve()
-        if not _is_within(md_path, root) or not md_path.is_file():
-            continue
-        try:
-            text = md_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-
-        lines = text.splitlines()
-        in_fence = False
-        fence_lang = ""
-        fence_start = 0
-        fence_lines: list[str] = []
-
-        for idx, line in enumerate(lines, start=1):
-            if not in_fence:
-                m_start = FENCE_START_PATTERN.match(line)
-                if m_start:
-                    in_fence = True
-                    fence_lang = m_start.group(1).lower()
-                    fence_start = idx + 1
-                    fence_lines = []
-                    continue
-
-                for m_link in MD_LINK_PATTERN.finditer(line):
-                    raw_target = m_link.group(1).strip().strip("<>")
-                    if not raw_target or raw_target.startswith("#") or raw_target.startswith(EXTERNAL_PREFIXES):
-                        continue
-                    path_part = raw_target.split("#", 1)[0]
-                    if not path_part:
-                        continue
-                    resolved = (md_path.parent / path_part).resolve()
-                    if not _is_within(resolved, root) or not resolved.exists():
-                        errors.append(
-                            {
-                                "kind": "broken_link",
-                                "location": rel,
-                                "line": idx,
-                                "target": raw_target,
-                                "message": f"Broken relative link `{raw_target}` in {rel}:{idx}.",
-                            }
-                        )
-            else:
-                if FENCE_END_PATTERN.match(line):
-                    if fence_lang in PYTHON_LANGS:
-                        block = "\n".join(fence_lines)
-                        try:
-                            ast.parse(block)
-                        except SyntaxError as exc:
-                            err_line = fence_start + (exc.lineno or 1) - 1
-                            errors.append(
-                                {
-                                    "kind": "invalid_python_fence",
-                                    "location": rel,
-                                    "line": err_line,
-                                    "target": "python",
-                                    "message": f"Invalid Python syntax in {rel}:{err_line}: {exc.msg}.",
-                                }
-                            )
-                    in_fence = False
-                else:
-                    fence_lines.append(line)
-
-        if in_fence:
-            errors.append(
-                {
-                    "kind": "unclosed_fence",
-                    "location": rel,
-                    "line": fence_start - 1,
-                    "target": fence_lang or "code",
-                    "message": f"Unclosed fenced code block starting at {rel}:{fence_start - 1}.",
-                }
-            )
-
-    return errors
+from collect_drift import collect_drift  # noqa: E402
+from markdown_docs import doc_error_key, validate_markdown_docs  # noqa: E402
 
 
-def _load_baseline(baseline_path: Path) -> tuple[set[tuple[str, str, str]], int]:
+def load_baseline(baseline_path: Path) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]], int]:
+    """Return the known drift, the known doc errors, and how many findings were saved."""
     if not baseline_path.is_file():
         raise ValueError(f"--baseline file not found: {baseline_path}")
     try:
-        data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        data = json.loads(baseline_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid --baseline JSON: {exc}") from exc
     if not isinstance(data, dict) or not isinstance(data.get("drift"), dict):
-        raise ValueError("--baseline JSON must contain a 'drift' object from collect_drift.py")
+        raise ValueError("--baseline JSON must contain a 'drift' object from `check --save-baseline`")
 
-    fingerprints: set[tuple[str, str, str]] = set()
+    drift: set[tuple[str, str, str]] = set()
     count = 0
     for items in data["drift"].values():
-        if not isinstance(items, list):
-            continue
-        for item in items:
+        for item in items if isinstance(items, list) else []:
             if isinstance(item, dict) and {"kind", "token", "location"} <= item.keys():
-                fingerprints.add((item["kind"], item["token"], item["location"]))
+                drift.add((item["kind"], item["token"], item["location"]))
                 count += 1
-    return fingerprints, count
+    errors = [e for e in data.get("doc_validation_errors") or [] if isinstance(e, dict)]
+    return drift, {doc_error_key(e) for e in errors}, count + len(errors)
 
 
 def format_verdict_markdown(verdict: dict) -> str:
@@ -163,14 +79,16 @@ def format_verdict_markdown(verdict: dict) -> str:
             ]
         )
 
+    lines.extend(f"> {note}\n" for note in verdict.get("notes", []))
+
     all_drift = [item for items in verdict["drift"].values() for item in items]
     if all_drift:
         lines.append("### Remaining Drift")
-        lines.append("| Rule | Category | Token | Location |")
-        lines.append("| :--- | :--- | :--- | :--- |")
+        lines.append("| Rule | Severity | Category | Token | Location |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- |")
         for item in all_drift:
             loc = f"{item['location']}:{item['line']}" if item.get("line") else item["location"]
-            lines.append(f"| `{item.get('rule_id', '')}` | `{item['kind']}` | `{item['token']}` | `{loc}` |")
+            lines.append(f"| `{item.get('rule_id', '')}` | {item.get('severity', 'error')} | `{item['kind']}` | `{item['token']}` | `{loc}` |")
         lines.append("")
 
     if verdict["doc_validation_errors"]:
@@ -208,31 +126,29 @@ def main(argv: list[str] | None = None) -> int:
             lang=args.lang,
         )
         doc_errors = validate_markdown_docs(repo_root, report["docs_scanned"])
-
+        drift_out = report["drift"]
+        baseline_count = None
         if args.baseline:
-            baseline_fps, baseline_count = _load_baseline(Path(args.baseline))
-            filtered_drift: dict[str, list[dict]] = {}
-            new_count = 0
-            for cat, items in report["drift"].items():
-                kept = [i for i in items if (i["kind"], i["token"], i["location"]) not in baseline_fps]
-                filtered_drift[cat] = kept
-                new_count += len(kept)
-            remaining = new_count
-            drift_out = filtered_drift
-        else:
-            baseline_count = None
-            remaining = report["summary"]["total_drift"]
-            drift_out = report["drift"]
+            known_drift, known_errors, baseline_count = load_baseline(Path(args.baseline))
+            drift_out = {
+                cat: [i for i in items if (i["kind"], i["token"], i["location"]) not in known_drift]
+                for cat, items in report["drift"].items()
+            }
+            doc_errors = [e for e in doc_errors if doc_error_key(e) not in known_errors]
     except ValueError as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
 
-    passed = remaining == 0 and len(doc_errors) == 0
+    remaining_items = [i for items in drift_out.values() for i in items]
+    remaining = len(remaining_items)
+    # Same rule as docs_drift.py: warnings are reported but don't block.
+    passed = not doc_errors and all(i["severity"] == "warning" for i in remaining_items)
     verdict: dict = {
         "gate": "PASS" if passed else "FAIL",
         "remaining_drift": remaining,
         "doc_validation_errors": doc_errors,
         "summary": report["summary"],
+        "notes": report["notes"],
         "drift": drift_out,
     }
     if baseline_count is not None:

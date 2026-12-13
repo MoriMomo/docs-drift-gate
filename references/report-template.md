@@ -1,20 +1,13 @@
-# Release Readiness & Docs-Drift Verdict
+# Docs check: PASS or FAIL
 
-**Gate Status:** `PASS` / `FAIL`  
-**Scope:** `<repo>` (scanned `<N>` exports, `<M>` CLI flags across `<K>` doc files)
+Compared `<scope: changes since v1.2.0, or the whole repo>`: `<N>` exports, `<M>` flags and `<K>` subcommands against `<D>` doc files.
 
-## Drift Findings
+| Finding | Where | What I did |
+| :--- | :--- | :--- |
+| `export_report` was undocumented | `README.md:42` | Added an API entry |
+| `old_helper` was renamed to `parse_config` | `docs/api.md:10` | Updated the name |
+| `--cov` belongs to pytest | `README.md:88` | False alarm, left as is |
 
-| Category | Token | Location | Resolution |
-| :--- | :--- | :--- | :--- |
-| `missing_from_docs` | `symbol_name` | `pkg/__init__.py` | Added API entry in `README.md` |
-| `stale_in_docs` | `old_symbol` | `README.md` | Removed stale reference |
-| `cli_flag_missing` | `--strict` | `pkg/cli.py` | Documented flag and default behavior |
-| `cli_flag_stale` | `--legacy` | `README.md` | Removed or marked with ignore comment |
+**Not checked:** `<anything from notes[] or the scanner's limits that matters here, or leave this line out>`
 
-## Verification Gate
-
-```text
-python3 scripts/verify_patch.py --repo .
--> gate: PASS (remaining_drift: 0)
-```
+Final run: `<the command>` exited `<code>`.
